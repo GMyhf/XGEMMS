@@ -6,20 +6,28 @@
 #include <string.h>
 
 
-#define HPLAI_INDEX2D(PTR, R, C, LDIM) ( ((PTR) + (R)) + sizeof(char) * (C) / sizeof(char) * (LDIM) )
+#define HPLAI_INDEX2D(PTR, R, C, LDIM) (((PTR) + (R)) + sizeof(char) * (C) / sizeof(char) * (LDIM))
 #define A(i, j) *HPLAI_INDEX2D(A, (i), (j), lda)
 #define B(i, j) *HPLAI_INDEX2D(B, (i), (j), ldb)
 #define C(i, j) *HPLAI_INDEX2D(C, (i), (j), ldc)
 
-template <int Columns>
-static inline void update_16xn(int kb, __m256 alpha,
-                               const float* a, size_t a_stride, const float* b, int ldb,
-                               float beta, float* c, int ldc) {
+static inline void add_product(float* dst, __m256 product, float beta) {
+    if (beta != 0.0f) {
+        const __m256 previous = _mm256_loadu_ps(dst);
+        product = beta == 1.0f ? _mm256_add_ps(product, previous)
+                              : _mm256_fmadd_ps(_mm256_set1_ps(beta), previous, product);
+    }
+    _mm256_storeu_ps(dst, product);
+}
+
+template <int Columns, bool TwoOutputs = false>
+static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_stride, const float* b, int ldb,
+                               float beta, float* c, int ldc, float* c2 = nullptr) {
     const __m256 beta_vec = _mm256_set1_ps(beta);
     __m256 top[Columns], bottom[Columns];
 #pragma GCC unroll 6
     for (int col = 0; col < Columns; ++col) {
-        if (beta == 0.0f) {
+        if (TwoOutputs || beta == 0.0f) {
             top[col] = _mm256_setzero_ps();
             bottom[col] = _mm256_setzero_ps();
         } else {
@@ -38,22 +46,32 @@ static inline void update_16xn(int kb, __m256 alpha,
         const __m256 a_bottom = _mm256_loadu_ps(src + 8);
 #pragma GCC unroll 6
         for (int col = 0; col < Columns; ++col) {
-            const __m256 b_vec = _mm256_mul_ps(alpha, _mm256_broadcast_ss(b + (size_t)col * ldb + kk));
+            __m256 b_vec = _mm256_broadcast_ss(b + (size_t)col * ldb + kk);
+            if constexpr (!TwoOutputs)
+                b_vec = _mm256_mul_ps(alpha, b_vec);
             top[col] = _mm256_fmadd_ps(a_top, b_vec, top[col]);
             bottom[col] = _mm256_fmadd_ps(a_bottom, b_vec, bottom[col]);
         }
     }
 #pragma GCC unroll 6
     for (int col = 0; col < Columns; ++col) {
-        float* dst = c + (size_t)col * ldc;
-        _mm256_storeu_ps(dst, top[col]);
-        _mm256_storeu_ps(dst + 8, bottom[col]);
+        const size_t offset = static_cast<size_t>(col) * ldc;
+        float* dst = c + offset;
+        if constexpr (TwoOutputs) {
+            add_product(dst, top[col], beta);
+            add_product(dst + 8, bottom[col], beta);
+            add_product(c2 + offset, top[col], beta);
+            add_product(c2 + offset + 8, bottom[col], beta);
+        } else {
+            _mm256_storeu_ps(dst, top[col]);
+            _mm256_storeu_ps(dst + 8, bottom[col]);
+        }
     }
 }
 
 template <int KC>
-static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda,
-                     const float* B, int ldb, float beta, float* C, int ldc) {
+static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, const float* B, int ldb,
+                     float beta, float* C, int ldc) {
     static_assert(KC > 0);
     constexpr int tile_m = 32, tile_n = 48;
     const int depth = alpha == 0.0f ? 0 : k;
@@ -96,6 +114,80 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda,
                 p += kb;
             } while (p < depth);
         }
+    }
+}
+
+static inline void pack_combination(int rows, int cols, const float* first, const float* second, int ld,
+                                    float alpha_first, float alpha_second, float* packed, int packed_ld) {
+    const __m256 scale_first = _mm256_set1_ps(alpha_first);
+    const __m256 scale_second = _mm256_set1_ps(alpha_second);
+    for (int col = 0; col < cols; ++col) {
+        const size_t offset = static_cast<size_t>(col) * ld;
+        for (int row = 0; row < rows; row += 8) {
+            __m256 value = _mm256_setzero_ps();
+            if (alpha_first != 0.0f)
+                value = _mm256_mul_ps(scale_first, _mm256_loadu_ps(first + offset + row));
+            if (alpha_second != 0.0f)
+                value = _mm256_fmadd_ps(scale_second, _mm256_loadu_ps(second + offset + row), value);
+            _mm256_storeu_ps(packed + static_cast<size_t>(col) * packed_ld + row, value);
+        }
+    }
+}
+
+// P = (alpha[0]*A1 + alpha[1]*A2) * (alpha[2]*B1 + alpha[3]*B2).
+// Both disjoint outputs receive beta*C + P. M, N and K are multiples of 32.
+// An input with a zero coefficient may be null.
+template <int KC>
+static void sgemm_fuse_nn(int m, int n, int k, float* alphas[4], const float* A1, const float* A2, int lda,
+                          const float* B1, const float* B2, int ldb, float beta, float* C1, float* C2, int ldc) {
+    static_assert(KC > 0 && KC % 8 == 0);
+    constexpr int tile_m = 32, tile_n = 48;
+    if (m == 0 || n == 0)
+        return;
+    const float a1 = *alphas[0], a2 = *alphas[1], b1 = *alphas[2], b2 = *alphas[3];
+    const int depth = (a1 == 0.0f && a2 == 0.0f) || (b1 == 0.0f && b2 == 0.0f) ? 0 : k;
+    if (depth == 0 && beta == 1.0f)
+        return;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    alignas(64) float packed_a[KC * tile_m];
+    alignas(64) float packed_b[KC * tile_n];
+    for (int j = 0; j < n; j += tile_n) {
+        const int tile_cols = std::min(tile_n, n - j);
+        int p = 0;
+        do {
+            const int kb = std::min(KC, depth - p);
+            const float chunk_beta = p == 0 ? beta : 1.0f;
+            // Reuse this B panel for all output row tiles.
+            if (kb != 0) {
+                const size_t offset = static_cast<size_t>(j) * ldb + p;
+                pack_combination(kb, tile_cols, b1 != 0.0f ? B1 + offset : nullptr,
+                                 b2 != 0.0f ? B2 + offset : nullptr, ldb, b1, b2, packed_b, KC);
+            }
+            for (int i = 0; i < m; i += tile_m) {
+                if (kb != 0) {
+                    const size_t offset = static_cast<size_t>(p) * lda + i;
+                    pack_combination(tile_m, kb, a1 != 0.0f ? A1 + offset : nullptr,
+                                     a2 != 0.0f ? A2 + offset : nullptr, lda, a1, a2, packed_a, tile_m);
+                }
+                for (int col = 0; col < tile_cols; col += 6) {
+                    const int columns = std::min(6, tile_cols - col);
+                    const float* b = packed_b + col * KC;
+                    for (int row = 0; row < tile_m; row += 16) {
+                        const float* a = packed_a + row;
+                        const size_t offset = static_cast<size_t>(j + col) * ldc + i + row;
+                        float* c1 = C1 + offset;
+                        float* c2 = C2 + offset;
+                        if (columns == 6)
+                            update_16xn<6, true>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2);
+                        else if (columns == 4)
+                            update_16xn<4, true>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2);
+                        else
+                            update_16xn<2, true>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2);
+                    }
+                }
+            }
+            p += kb;
+        } while (p < depth);
     }
 }
 
