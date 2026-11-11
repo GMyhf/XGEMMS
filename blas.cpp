@@ -20,10 +20,9 @@ static inline void add_product(float* dst, __m256 product, float beta) {
     _mm256_storeu_ps(dst, product);
 }
 
-template <int Columns, bool Fused = false, int OutputCount = 2>
+template <int Columns, bool Fused = false, int OutputCount>
 static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_stride, const float* b, int ldb,
-                               float beta, float* c, int ldc, float* c2 = nullptr,
-                               float* const* extra_outputs = nullptr) {
+                               float beta, float* const (&outputs)[OutputCount], int ldc, size_t tile_offset = 0) {
     const __m256 beta_vec = _mm256_set1_ps(beta);
     __m256 top[Columns], bottom[Columns];
 #pragma GCC unroll 6
@@ -32,7 +31,7 @@ static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_st
             top[col] = _mm256_setzero_ps();
             bottom[col] = _mm256_setzero_ps();
         } else {
-            const float* dst = c + (size_t)col * ldc;
+            const float* dst = outputs[0] + tile_offset + (size_t)col * ldc;
             top[col] = _mm256_loadu_ps(dst);
             bottom[col] = _mm256_loadu_ps(dst + 8);
             if (beta != 1.0f) {
@@ -56,25 +55,16 @@ static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_st
     }
 #pragma GCC unroll 6
     for (int col = 0; col < Columns; ++col) {
-        const size_t offset = static_cast<size_t>(col) * ldc;
-        float* dst = c + offset;
-        if constexpr (Fused) {
-            add_product(dst, top[col], beta);
-            add_product(dst + 8, bottom[col], beta);
-            if constexpr (OutputCount >= 2) {
-                add_product(c2 + offset, top[col], beta);
-                add_product(c2 + offset + 8, bottom[col], beta);
+        const size_t offset = tile_offset + static_cast<size_t>(col) * ldc;
+        for (int out = 0; out < OutputCount; ++out) {
+            float* dst = outputs[out] + offset;
+            if constexpr (Fused) {
+                add_product(dst, top[col], beta);
+                add_product(dst + 8, bottom[col], beta);
+            } else {
+                _mm256_storeu_ps(dst, top[col]);
+                _mm256_storeu_ps(dst + 8, bottom[col]);
             }
-            if constexpr (OutputCount > 2) {
-                for (int i = 0; i < OutputCount - 2; ++i) {
-                    float* extra = extra_outputs[i] + offset;
-                    add_product(extra, top[col], beta);
-                    add_product(extra + 8, bottom[col], beta);
-                }
-            }
-        } else {
-            _mm256_storeu_ps(dst, top[col]);
-            _mm256_storeu_ps(dst + 8, bottom[col]);
         }
     }
 }
@@ -112,13 +102,13 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
                     const float* b = kb != 0 ? &B(p, j + col) : nullptr;
                     for (int row = 0; row < tile_m; row += 16) {
                         const float* a = a_panel ? a_panel + row : nullptr;
-                        float* c = &C(i + row, j + col);
+                        float* const outputs[] = {&C(i + row, j + col)};
                         if (columns == 6)
-                            update_16xn<6>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, c, ldc);
+                            update_16xn<6>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, outputs, ldc);
                         else if (columns == 4)
-                            update_16xn<4>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, c, ldc);
+                            update_16xn<4>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, outputs, ldc);
                         else
-                            update_16xn<2>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, c, ldc);
+                            update_16xn<2>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, outputs, ldc);
                     }
                 }
                 p += kb;
@@ -127,55 +117,9 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
     }
 }
 
-static inline void pack_combination(int rows, int cols, const float* first, const float* second, int ld,
-                                    float alpha_first, float alpha_second, float* packed, int packed_ld) {
-    const __m256 scale_first = _mm256_set1_ps(alpha_first);
-    const __m256 scale_second = _mm256_set1_ps(alpha_second);
-    for (int col = 0; col < cols; ++col) {
-        const size_t offset = static_cast<size_t>(col) * ld;
-        for (int row = 0; row < rows; row += 8) {
-            __m256 value = _mm256_setzero_ps();
-            if (alpha_first != 0.0f)
-                value = _mm256_mul_ps(scale_first, _mm256_loadu_ps(first + offset + row));
-            if (alpha_second != 0.0f)
-                value = _mm256_fmadd_ps(scale_second, _mm256_loadu_ps(second + offset + row), value);
-            _mm256_storeu_ps(packed + static_cast<size_t>(col) * packed_ld + row, value);
-        }
-    }
-}
-
-template <int InputCount>
-static inline void pack_combination(int rows, int cols, const float* const (&inputs)[InputCount],
-                                    size_t start, int ld, const float (&coefficients)[InputCount],
-                                    float* packed, int packed_ld) {
-    if constexpr (InputCount == 2) {
-        pack_combination(rows, cols, coefficients[0] != 0.0f ? inputs[0] + start : nullptr,
-                         coefficients[1] != 0.0f ? inputs[1] + start : nullptr, ld,
-                         coefficients[0], coefficients[1], packed, packed_ld);
-    } else {
-        __m256 scales[InputCount];
-        for (int i = 0; i < InputCount; ++i)
-            scales[i] = _mm256_set1_ps(coefficients[i]);
-        for (int col = 0; col < cols; ++col) {
-            const size_t offset = start + static_cast<size_t>(col) * ld;
-            for (int row = 0; row < rows; row += 8) {
-                __m256 value = _mm256_setzero_ps();
-                if (coefficients[0] != 0.0f)
-                    value = _mm256_mul_ps(scales[0], _mm256_loadu_ps(inputs[0] + offset + row));
-#pragma GCC unroll 8
-                for (int i = 1; i < InputCount; ++i) {
-                    if (coefficients[i] != 0.0f)
-                        value = _mm256_fmadd_ps(scales[i], _mm256_loadu_ps(inputs[i] + offset + row), value);
-                }
-                _mm256_storeu_ps(packed + static_cast<size_t>(col) * packed_ld + row, value);
-            }
-        }
-    }
-}
-
 // alphas holds the A coefficients followed by the B coefficients.
 // Each disjoint output receives beta*C + P. M, N and K are multiples of 32.
-// An input with a zero coefficient may be null.
+// Every listed A and B input is read when K is positive.
 template <int KC, int input_nums_A, int input_nums_B, int output_nums>
 static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
                           const float* const (&A)[input_nums_A], int lda,
@@ -184,19 +128,13 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
     static_assert(KC > 0 && KC % 8 == 0);
     static_assert(input_nums_A > 0 && input_nums_B > 0 && output_nums > 0);
     constexpr int tile_m = 32, tile_n = 48;
-    if (m == 0 || n == 0)
+    if (m == 0 || n == 0 || (k == 0 && beta == 1.0f))
         return;
-    float a_coefficients[input_nums_A], b_coefficients[input_nums_B];
+    __m256 a_scales[input_nums_A], b_scales[input_nums_B];
     for (int i = 0; i < input_nums_A; ++i)
-        a_coefficients[i] = *alphas[i];
+        a_scales[i] = _mm256_broadcast_ss(alphas[i]);
     for (int i = 0; i < input_nums_B; ++i)
-        b_coefficients[i] = *alphas[input_nums_A + i];
-    const auto nonzero = [](float coefficient) { return coefficient != 0.0f; };
-    const bool has_a = std::any_of(a_coefficients, a_coefficients + input_nums_A, nonzero);
-    const bool has_b = std::any_of(b_coefficients, b_coefficients + input_nums_B, nonzero);
-    const int depth = has_a && has_b ? k : 0;
-    if (depth == 0 && beta == 1.0f)
-        return;
+        b_scales[i] = _mm256_broadcast_ss(alphas[input_nums_A + i]);
     const __m256 one = _mm256_set1_ps(1.0f);
     alignas(64) float packed_a[KC * tile_m];
     alignas(64) float packed_b[KC * tile_n];
@@ -204,22 +142,31 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
         const int tile_cols = std::min(tile_n, n - j);
         int p = 0;
         do {
-            const int kb = std::min(KC, depth - p);
+            const int kb = std::min(KC, k - p);
             const float chunk_beta = p == 0 ? beta : 1.0f;
             // Reuse this B panel for all output row tiles.
-            if (kb != 0) {
-                const size_t offset = static_cast<size_t>(j) * ldb + p;
-                // 只允许改这段函数
-                pack_combination(kb, tile_cols, B, offset, ldb, b_coefficients, packed_b, KC);
-                // 只允许改这段函数
+            for (int col = 0; col < tile_cols; ++col) {
+                const size_t col_offset = static_cast<size_t>(j + col) * ldb + p;
+                for (int kk = 0; kk < kb; kk += 8) {
+                    const size_t offset = col_offset + kk;
+                    __m256 value = _mm256_setzero_ps();
+#pragma GCC unroll 8
+                    for (int input = 0; input < input_nums_B; ++input)
+                        value = _mm256_fmadd_ps(b_scales[input], _mm256_loadu_ps(B[input] + offset), value);
+                    _mm256_storeu_ps(packed_b + col * KC + kk, value);
+                }
             }
             for (int i = 0; i < m; i += tile_m) {
-                if (kb != 0) {
-                    const size_t offset = static_cast<size_t>(p) * lda + i;
-                    // 只允许改这段函数
-                    pack_combination(tile_m, kb, A, offset, lda, a_coefficients, packed_a, tile_m);
-                    // 只允许改这段函数
-                    // 不准大改架构，只把融合乘加的次数改多
+                for (int kk = 0; kk < kb; ++kk) {
+                    const size_t col_offset = static_cast<size_t>(p + kk) * lda + i;
+                    for (int row = 0; row < tile_m; row += 8) {
+                        const size_t offset = col_offset + row;
+                        __m256 value = _mm256_setzero_ps();
+#pragma GCC unroll 8
+                        for (int input = 0; input < input_nums_A; ++input)
+                            value = _mm256_fmadd_ps(a_scales[input], _mm256_loadu_ps(A[input] + offset), value);
+                        _mm256_storeu_ps(packed_a + kk * tile_m + row, value);
+                    }
                 }
                 for (int col = 0; col < tile_cols; col += 6) {
                     const int columns = std::min(6, tile_cols - col);
@@ -227,29 +174,17 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
                     for (int row = 0; row < tile_m; row += 16) {
                         const float* a = packed_a + row;
                         const size_t offset = static_cast<size_t>(j + col) * ldc + i + row;
-                        // 只允许改这段函数
-                        float* c1 = C[0] + offset;
-                        float* c2 = nullptr;
-                        if constexpr (output_nums >= 2)
-                            c2 = C[1] + offset;
-                        float* extra_outputs[output_nums > 2 ? output_nums - 2 : 1];
-                        if constexpr (output_nums > 2) {
-                            for (int output = 2; output < output_nums; ++output)
-                                extra_outputs[output - 2] = C[output] + offset;
-                        }
                         if (columns == 6)
-                            update_16xn<6, true, output_nums>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2, extra_outputs);
+                            update_16xn<6, true>(kb, one, a, tile_m, b, KC, chunk_beta, C, ldc, offset);
                         else if (columns == 4)
-                            update_16xn<4, true, output_nums>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2, extra_outputs);
+                            update_16xn<4, true>(kb, one, a, tile_m, b, KC, chunk_beta, C, ldc, offset);
                         else
-                            update_16xn<2, true, output_nums>(kb, one, a, tile_m, b, KC, chunk_beta, c1, ldc, c2, extra_outputs);
-                        // 只允许改这段函数
-                        // 只是算完之后多add_product几次
+                            update_16xn<2, true>(kb, one, a, tile_m, b, KC, chunk_beta, C, ldc, offset);
                     }
                 }
             }
             p += kb;
-        } while (p < depth);
+        } while (p < k);
     }
 }
 
