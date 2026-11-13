@@ -7,6 +7,8 @@
 #include <string.h>
 #include <type_traits>
 
+#include "strassen_winograd.hpp"
+
 
 #define HPLAI_INDEX2D(PTR, R, C, LDIM) (((PTR) + (R)) + sizeof(char) * (C) / sizeof(char) * (LDIM))
 #define A(i, j) *HPLAI_INDEX2D(A, (i), (j), lda)
@@ -160,7 +162,7 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
                           float* const (&C)[output_nums], int ldc) {
     static_assert(KC > 0 && KC % 8 == 0);
     static_assert(input_nums_A > 0 && input_nums_B > 0 && output_nums > 0);
-    constexpr int tile_m = 32, tile_n = 48;
+    constexpr int tile_m = 32, tile_n = PackC ? 144 : 48;
     if (m == 0 || n == 0 || (k == 0 && beta == 1.0f))
         return;
     __m256 a_scales[input_nums_A], b_scales[input_nums_B];
@@ -252,6 +254,68 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
 }
 
 #undef BLAS_ALWAYS_INLINE
+
+namespace winograd_detail {
+
+void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+    const int mh = m / 2, nh = n / 2, kh = k / 2;
+    const auto run = [&](auto chunk, auto pack) {
+        constexpr int KC = decltype(chunk)::value;
+        constexpr bool PackC = decltype(pack)::value;
+        schedule(m, n, k, a, lda, b, ldb, c, ldc, [&](const auto& ap, const auto& bp,
+                                                      const auto& outputs, const auto& scales, float beta) {
+            constexpr int AC = std::tuple_size_v<std::decay_t<decltype(ap)>>;
+            constexpr int BC = std::tuple_size_v<std::decay_t<decltype(bp)>>;
+            constexpr int CC = std::tuple_size_v<std::decay_t<decltype(outputs)>>;
+            const float* left[AC];
+            const float* right[BC];
+            float* dest[CC];
+            const float* alphas[AC + BC];
+            std::copy(ap.begin(), ap.end(), left);
+            std::copy(bp.begin(), bp.end(), right);
+            std::copy(outputs.begin(), outputs.end(), dest);
+            for (int i = 0; i < AC + BC; ++i)
+                alphas[i] = &scales[i];
+            sgemm_fuse_nn<KC, AC, BC, CC, PackC>(mh, nh, kh, alphas, left, lda, right, ldb, beta, dest, ldc);
+        });
+    };
+    if (k <= 256)
+        run(std::integral_constant<int, 32>{}, std::false_type{});
+    else
+        run(std::integral_constant<int, 8>{}, std::true_type{});
+}
+
+void combine(int rows, int cols, const float* const* inputs, int count, int ld,
+             const float* scales, float* dst) {
+    // Each Winograd operand has at most four terms.
+    __m256 factors[4];
+    for (int i = 0; i < count; ++i)
+        factors[i] = _mm256_set1_ps(scales[i]);
+    for (int col = 0; col < cols; ++col) {
+        const size_t offset = static_cast<size_t>(col) * ld;
+        float* packed = dst + static_cast<size_t>(col) * rows;
+        for (int row = 0; row < rows; row += 8) {
+            __m256 value = _mm256_setzero_ps();
+            for (int i = 0; i < count; ++i)
+                value = _mm256_fmadd_ps(factors[i], _mm256_loadu_ps(inputs[i] + offset + row), value);
+            _mm256_storeu_ps(packed + row, value);
+        }
+    }
+}
+
+void writeback(int m, int n, const float* product, float* const* outputs, int count, int ldc, float beta) {
+    for (int col = 0; col < n; ++col) {
+        const float* src = product + static_cast<size_t>(col) * m;
+        const size_t offset = static_cast<size_t>(col) * ldc;
+        for (int row = 0; row < m; row += 8) {
+            const __m256 value = _mm256_loadu_ps(src + row);
+            for (int i = 0; i < count; ++i)
+                add_product(outputs[i] + offset + row, value, beta);
+        }
+    }
+}
+
+} // namespace winograd_detail
 
 // The caller supplies M, N and K as multiples of 32.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
