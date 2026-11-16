@@ -7,6 +7,10 @@
 #include <string.h>
 #include <type_traits>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "strassen_winograd.hpp"
 
 
@@ -14,12 +18,6 @@
 #define A(i, j) *HPLAI_INDEX2D(A, (i), (j), lda)
 #define B(i, j) *HPLAI_INDEX2D(B, (i), (j), ldb)
 #define C(i, j) *HPLAI_INDEX2D(C, (i), (j), ldc)
-
-#if defined(__GNUC__) || defined(__clang__)
-#define BLAS_ALWAYS_INLINE __attribute__((always_inline))
-#else
-#define BLAS_ALWAYS_INLINE
-#endif
 
 static inline void add_product(float* dst, __m256 product, float beta) {
     if (beta != 0.0f) {
@@ -34,7 +32,7 @@ enum class GemmMode { Plain, Fused, PackedC };
 
 template <int Columns, GemmMode Mode = GemmMode::Plain, int OutputCount>
 static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_stride, const float* b, int ldb,
-                               float beta, float* const (&outputs)[OutputCount], int ldc, size_t tile_offset = 0) {
+                               float beta, float* const (&outputs)[OutputCount], int ldc, size_t tile_offset) {
     const __m256 beta_vec = _mm256_set1_ps(beta);
     __m256 top[Columns], bottom[Columns];
 #pragma GCC unroll 6
@@ -81,31 +79,21 @@ static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_st
     }
 }
 
-template <int TileColumns, typename Update>
-static inline BLAS_ALWAYS_INLINE void for_column_tiles(int n, const Update& update) {
-    static_assert(TileColumns > 0 && TileColumns % 6 == 0);
-    int j = 0;
-    for (; n - j >= TileColumns; j += TileColumns)
-        update(std::integral_constant<int, 0>{}, j, TileColumns);
-
-    const int columns = n - j;
-    if (columns == 0)
-        return;
-    // Only the final tile can have a partial microkernel column block.
-    switch (columns % 6) {
-    case 0: update(std::integral_constant<int, 0>{}, j, columns); break;
-    case 2: update(std::integral_constant<int, 2>{}, j, columns); break;
-    case 4: update(std::integral_constant<int, 4>{}, j, columns); break;
+template <GemmMode Mode, int OutputCount>
+static inline void update_32xn(int columns, int kb, __m256 alpha, const float* a, size_t a_stride,
+                               const float* b, int ldb, float beta, float* const (&outputs)[OutputCount],
+                               int ldc, size_t offset) {
+    // Matrix widths are multiples of 32, so the last block has 2, 4 or 6 columns.
+    for (int row = 0; row < 32; row += 16) {
+        const float* a_rows = a ? a + row : nullptr;
+        const size_t c_offset = offset + row;
+        if (columns == 6)
+            update_16xn<6, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
+        else if (columns == 4)
+            update_16xn<4, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
+        else
+            update_16xn<2, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
     }
-}
-
-template <int TailColumns, typename Update>
-static inline void for_column_blocks(int columns, const Update& update) {
-    const int full_columns = columns - TailColumns;
-    for (int col = 0; col < full_columns; col += 6)
-        update(std::integral_constant<int, 6>{}, col);
-    if constexpr (TailColumns != 0)
-        update(std::integral_constant<int, TailColumns>{}, full_columns);
 }
 
 template <int KC>
@@ -119,8 +107,9 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
     const bool pack_a = lda % 512 == 0;
     const size_t a_stride = pack_a ? tile_m : lda;
     alignas(64) float packed_a[KC * tile_m];
-    for_column_tiles<tile_n>(n, [&](auto tail, int j, int tile_cols) {
-        constexpr int tail_columns = decltype(tail)::value;
+    float* const outputs[] = {C};
+    for (int j = 0; j < n; j += tile_n) {
+        const int tile_cols = std::min(tile_n, n - j);
         for (int i = 0; i < m; i += tile_m) {
             int p = 0;
             // An empty K still scales C once, without accessing A or B.
@@ -129,32 +118,102 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
                 const float chunk_beta = p == 0 ? beta : 1.0f;
                 const float* a_panel = nullptr;
                 if (kb != 0) {
-                    a_panel = &A(i, p);
+                    a_panel = A + static_cast<size_t>(p) * lda + i;
                     if (pack_a) {
                         for (int kk = 0; kk < kb; ++kk)
-                            memcpy(packed_a + kk * tile_m, &A(i, p + kk), tile_m * sizeof(float));
+                            memcpy(packed_a + kk * tile_m, a_panel + static_cast<size_t>(kk) * lda,
+                                   tile_m * sizeof(float));
                         a_panel = packed_a;
                     }
                 }
-                for_column_blocks<tail_columns>(tile_cols, [&](auto width, int col) {
-                    constexpr int columns = decltype(width)::value;
-                    const float* b = kb != 0 ? &B(p, j + col) : nullptr;
-                    for (int row = 0; row < tile_m; row += 16) {
-                        const float* a = a_panel ? a_panel + row : nullptr;
-                        float* const outputs[] = {&C(i + row, j + col)};
-                        update_16xn<columns>(kb, alpha_vec, a, a_stride, b, ldb, chunk_beta, outputs, ldc);
-                    }
-                });
+                for (int col = 0; col < tile_cols; col += 6) {
+                    const int columns = std::min(6, tile_cols - col);
+                    const float* b = kb != 0 ? B + static_cast<size_t>(j + col) * ldb + p : nullptr;
+                    const size_t offset = static_cast<size_t>(j + col) * ldc + i;
+                    update_32xn<GemmMode::Plain>(columns, kb, alpha_vec, a_panel, a_stride,
+                                                 b, ldb, chunk_beta, outputs, ldc, offset);
+                }
                 p += kb;
             } while (p < depth);
         }
-    });
+    }
+}
+
+// Compute one output tile across all K panels. The packing buffers belong to this tile.
+template <int KC, bool PackC, int TileColumns, int input_nums_A, int input_nums_B, int output_nums>
+static void sgemm_fused_tile(int j, int tile_cols, int row_begin, int row_end, int k,
+                             const float* const (&A)[input_nums_A], int lda, const __m256* a_scales,
+                             const float* const (&B)[input_nums_B], int ldb, const __m256* b_scales,
+                             float beta, float* const (&C)[output_nums], int ldc) {
+    constexpr int tile_m = 32;
+    const __m256 one = _mm256_set1_ps(1.0f);
+    alignas(64) float packed_a[KC * tile_m];
+    alignas(64) float packed_b[KC * TileColumns];
+    std::unique_ptr<float[]> packed_c;
+    if constexpr (PackC)
+        packed_c.reset(new float[static_cast<size_t>(row_end - row_begin) * TileColumns]);
+    float* const product[] = {packed_c.get()};
+
+    int p = 0;
+    do {
+        const int kb = std::min(KC, k - p);
+        const float chunk_beta = p == 0 ? beta : 1.0f;
+        // Reuse this B panel for all output row blocks.
+        for (int col = 0; col < tile_cols; ++col) {
+            const size_t col_offset = static_cast<size_t>(j + col) * ldb + p;
+            for (int kk = 0; kk < kb; kk += 8) {
+                __m256 value = _mm256_setzero_ps();
+#pragma GCC unroll 8
+                for (int input = 0; input < input_nums_B; ++input)
+                    value = _mm256_fmadd_ps(b_scales[input], _mm256_loadu_ps(B[input] + col_offset + kk), value);
+                _mm256_storeu_ps(packed_b + col * KC + kk, value);
+            }
+        }
+        for (int i = row_begin; i < row_end; i += tile_m) {
+            for (int kk = 0; kk < kb; ++kk) {
+                const size_t col_offset = static_cast<size_t>(p + kk) * lda + i;
+                for (int row = 0; row < tile_m; row += 8) {
+                    __m256 value = _mm256_setzero_ps();
+#pragma GCC unroll 8
+                    for (int input = 0; input < input_nums_A; ++input)
+                        value = _mm256_fmadd_ps(a_scales[input], _mm256_loadu_ps(A[input] + col_offset + row), value);
+                    _mm256_storeu_ps(packed_a + kk * tile_m + row, value);
+                }
+            }
+            for (int col = 0; col < tile_cols; col += 6) {
+                const int columns = std::min(6, tile_cols - col);
+                const float* b = packed_b + col * KC;
+                if constexpr (PackC) {
+                    const size_t offset = static_cast<size_t>(i - row_begin) * TileColumns + col * tile_m;
+                    update_32xn<GemmMode::PackedC>(columns, kb, one, packed_a, tile_m, b, KC,
+                                                   p == 0 ? 0.0f : 1.0f, product, tile_m, offset);
+                } else {
+                    const size_t offset = static_cast<size_t>(j + col) * ldc + i;
+                    update_32xn<GemmMode::Fused>(columns, kb, one, packed_a, tile_m, b, KC,
+                                                 chunk_beta, C, ldc, offset);
+                }
+            }
+        }
+        p += kb;
+    } while (p < k);
+
+    if constexpr (PackC) {
+        for (int col = 0; col < tile_cols; ++col) {
+            const size_t c_col = static_cast<size_t>(j + col) * ldc;
+            for (int i = row_begin; i < row_end; i += tile_m) {
+                const float* src = product[0] + static_cast<size_t>(i - row_begin) * TileColumns + col * tile_m;
+                for (int row = 0; row < tile_m; row += 8) {
+                    const __m256 value = _mm256_loadu_ps(src + row);
+                    for (float* dst : C)
+                        add_product(dst + c_col + i + row, value, beta);
+                }
+            }
+        }
+    }
 }
 
 // alphas holds the A coefficients followed by the B coefficients.
 // Each disjoint output receives beta*C + P. M, N and K are multiples of 32.
-// Every listed A and B input is read when K is positive.
-// PackC buffers one column panel of P and applies beta when scattering it to C.
 template <int KC, int input_nums_A, int input_nums_B, int output_nums, bool PackC = false>
 static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
                           const float* const (&A)[input_nums_A], int lda,
@@ -162,84 +221,37 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
                           float* const (&C)[output_nums], int ldc) {
     static_assert(KC > 0 && KC % 8 == 0);
     static_assert(input_nums_A > 0 && input_nums_B > 0 && output_nums > 0);
-    constexpr int tile_m = 32, tile_n = PackC ? 144 : 48;
+    constexpr int tile_n = PackC ? 144 : 48;
     if (m == 0 || n == 0 || (k == 0 && beta == 1.0f))
         return;
+
     __m256 a_scales[input_nums_A], b_scales[input_nums_B];
     for (int i = 0; i < input_nums_A; ++i)
         a_scales[i] = _mm256_broadcast_ss(alphas[i]);
     for (int i = 0; i < input_nums_B; ++i)
         b_scales[i] = _mm256_broadcast_ss(alphas[input_nums_A + i]);
-    const __m256 one = _mm256_set1_ps(1.0f);
-    alignas(64) float packed_a[KC * tile_m];
-    alignas(64) float packed_b[KC * tile_n];
-    std::unique_ptr<float[]> packed_c;
-    if constexpr (PackC)
-        packed_c.reset(new float[static_cast<size_t>(m) * tile_n]);
-    float* const product[] = {packed_c.get()};
-    for_column_tiles<tile_n>(n, [&](auto tail, int j, int tile_cols) BLAS_ALWAYS_INLINE {
-        constexpr int tail_columns = decltype(tail)::value;
-        int p = 0;
-        do {
-            const int kb = std::min(KC, k - p);
-            const float chunk_beta = p == 0 ? beta : 1.0f;
-            // Reuse this B panel for all output row tiles.
-            for (int col = 0; col < tile_cols; ++col) {
-                const size_t col_offset = static_cast<size_t>(j + col) * ldb + p;
-                for (int kk = 0; kk < kb; kk += 8) {
-                    const size_t offset = col_offset + kk;
-                    __m256 value = _mm256_setzero_ps();
-#pragma GCC unroll 8
-                    for (int input = 0; input < input_nums_B; ++input)
-                        value = _mm256_fmadd_ps(b_scales[input], _mm256_loadu_ps(B[input] + offset), value);
-                    _mm256_storeu_ps(packed_b + col * KC + kk, value);
-                }
-            }
-            for (int i = 0; i < m; i += tile_m) {
-                for (int kk = 0; kk < kb; ++kk) {
-                    const size_t col_offset = static_cast<size_t>(p + kk) * lda + i;
-                    for (int row = 0; row < tile_m; row += 8) {
-                        const size_t offset = col_offset + row;
-                        __m256 value = _mm256_setzero_ps();
-#pragma GCC unroll 8
-                        for (int input = 0; input < input_nums_A; ++input)
-                            value = _mm256_fmadd_ps(a_scales[input], _mm256_loadu_ps(A[input] + offset), value);
-                        _mm256_storeu_ps(packed_a + kk * tile_m + row, value);
-                    }
-                }
-                for_column_blocks<tail_columns>(tile_cols, [&](auto width, int col) {
-                    constexpr int columns = decltype(width)::value;
-                    const float* b = packed_b + col * KC;
-                    for (int row = 0; row < tile_m; row += 16) {
-                        const float* a = packed_a + row;
-                        if constexpr (PackC) {
-                            const size_t offset = static_cast<size_t>(i) * tile_n + col * tile_m + row;
-                            update_16xn<columns, GemmMode::PackedC>(kb, one, a, tile_m, b, KC,
-                                                                   p == 0 ? 0.0f : 1.0f, product, tile_m, offset);
-                        } else {
-                            const size_t offset = static_cast<size_t>(j + col) * ldc + i + row;
-                            update_16xn<columns, GemmMode::Fused>(kb, one, a, tile_m, b, KC, chunk_beta, C, ldc, offset);
-                        }
-                    }
-                });
-            }
-            p += kb;
-        } while (p < k);
-        if constexpr (PackC) {
-            // Each row tile of the product has a leading dimension of tile_m.
-            for (int col = 0; col < tile_cols; ++col) {
-                const size_t c_col = static_cast<size_t>(j + col) * ldc;
-                for (int i = 0; i < m; i += tile_m) {
-                    const float* src = product[0] + static_cast<size_t>(i) * tile_n + col * tile_m;
-                    for (int row = 0; row < tile_m; row += 8) {
-                        const __m256 value = _mm256_loadu_ps(src + row);
-                        for (float* dst : C)
-                            add_product(dst + c_col + i + row, value, beta);
-                    }
-                }
+
+#ifdef _OPENMP
+    // Leaves inside outer tasks run serially.
+    if (m >= 512 && n >= 512 && k >= 512 && !omp_in_parallel() && omp_get_max_threads() > 1) {
+        constexpr int target_tiles = 16;
+        const int column_tiles = (n + tile_n - 1) / tile_n;
+        const int wanted_row_tiles = std::min(m / 32, (target_tiles + column_tiles - 1) / column_tiles);
+        const int tile_rows = ((m + wanted_row_tiles - 1) / wanted_row_tiles + 31) / 32 * 32;
+#pragma omp parallel for collapse(2) schedule(static)
+        for (int j = 0; j < n; j += tile_n) {
+            for (int i = 0; i < m; i += tile_rows) {
+                sgemm_fused_tile<KC, PackC, tile_n>(j, std::min(tile_n, n - j), i, std::min(m, i + tile_rows),
+                                                    k, A, lda, a_scales, B, ldb, b_scales, beta, C, ldc);
             }
         }
-    });
+        return;
+    }
+#endif
+    for (int j = 0; j < n; j += tile_n) {
+        sgemm_fused_tile<KC, PackC, tile_n>(j, std::min(tile_n, n - j), 0, m,
+                                            k, A, lda, a_scales, B, ldb, b_scales, beta, C, ldc);
+    }
 }
 
 template <int KC, int input_nums_A = 2, int input_nums_B = 2, int output_nums = 2, bool PackC = false>
@@ -253,36 +265,36 @@ static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
     sgemm_fuse_nn<KC, 2, 2, 2, PackC>(m, n, k, alphas, a, lda, b, ldb, beta, c, ldc);
 }
 
-#undef BLAS_ALWAYS_INLINE
-
 namespace winograd_detail {
 
-void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+template <int KC, bool PackC>
+static void leaf_products(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
     const int mh = m / 2, nh = n / 2, kh = k / 2;
-    const auto run = [&](auto chunk, auto pack) {
-        constexpr int KC = decltype(chunk)::value;
-        constexpr bool PackC = decltype(pack)::value;
-        schedule(m, n, k, a, lda, b, ldb, c, ldc, [&](const auto& ap, const auto& bp,
-                                                      const auto& outputs, const auto& scales, float beta) {
-            constexpr int AC = std::tuple_size_v<std::decay_t<decltype(ap)>>;
-            constexpr int BC = std::tuple_size_v<std::decay_t<decltype(bp)>>;
-            constexpr int CC = std::tuple_size_v<std::decay_t<decltype(outputs)>>;
-            const float* left[AC];
-            const float* right[BC];
-            float* dest[CC];
-            const float* alphas[AC + BC];
-            std::copy(ap.begin(), ap.end(), left);
-            std::copy(bp.begin(), bp.end(), right);
-            std::copy(outputs.begin(), outputs.end(), dest);
-            for (int i = 0; i < AC + BC; ++i)
-                alphas[i] = &scales[i];
-            sgemm_fuse_nn<KC, AC, BC, CC, PackC>(mh, nh, kh, alphas, left, lda, right, ldb, beta, dest, ldc);
-        });
-    };
+    schedule(m, n, k, a, lda, b, ldb, c, ldc, [&](const auto& ap, const auto& bp,
+                                                  const auto& outputs, const auto& scales, float beta) {
+        constexpr int AC = std::tuple_size_v<std::decay_t<decltype(ap)>>;
+        constexpr int BC = std::tuple_size_v<std::decay_t<decltype(bp)>>;
+        constexpr int CC = std::tuple_size_v<std::decay_t<decltype(outputs)>>;
+        const float* left[AC];
+        const float* right[BC];
+        float* dest[CC];
+        const float* alphas[AC + BC];
+        std::copy(ap.begin(), ap.end(), left);
+        std::copy(bp.begin(), bp.end(), right);
+        std::copy(outputs.begin(), outputs.end(), dest);
+        for (int i = 0; i < AC + BC; ++i)
+            alphas[i] = &scales[i];
+        sgemm_fuse_nn<KC, AC, BC, CC, PackC>(mh, nh, kh, alphas, left, lda, right, ldb, beta, dest, ldc);
+    });
+}
+
+void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
     if (k <= 256)
-        run(std::integral_constant<int, 32>{}, std::false_type{});
+        leaf_products<32, false>(m, n, k, a, lda, b, ldb, c, ldc);
+    else if (m >= 1024 && n >= 1024 && k >= 1024)
+        leaf_products<64, true>(m, n, k, a, lda, b, ldb, c, ldc);
     else
-        run(std::integral_constant<int, 8>{}, std::true_type{});
+        leaf_products<8, true>(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 void combine(int rows, int cols, const float* const* inputs, int count, int ld,

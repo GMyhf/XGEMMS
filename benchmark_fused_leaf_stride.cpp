@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Usage: benchmark_fused_leaf_stride [reverse]");
         pin_to_fastest_core();
         std::puts("# One full Winograd leaf: seven fused multi-input/output products; FP32 column-major, single thread");
-        std::puts("# KC=32/direct for 256^3 products; KC=8/PackedC for 512^3 products");
+        std::puts("# KC=8/PackedC for 256^3 products; KC=64/PackedC for 512^3 products");
         std::puts("leaf_size,parent_size,ld,batches,repeats,median_ms,min_ms,max_ms,max_sample_abs_error");
         for (int leaf_size : {256, 512}) {
             std::array<int, 3> strides{2 * leaf_size, 8192, 16384};
