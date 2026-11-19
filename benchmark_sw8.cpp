@@ -1,30 +1,34 @@
 #include "benchmark_support.hpp"
-#include "strassen_winograd.hpp"
+#include "strassen.hpp"
 
 #include <omp.h>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
 
 using Sgemm = void (*)(int, int, int, int, int, int, float, const float*, int,
                        const float*, int, float, float*, int);
 
-enum class ParallelMode { Leaf, Outer, Dag, FusedDag };
+enum class ParallelMode { Leaf, Outer, Dag, FusedDag, FlatCompare };
 
 static const char* mode_name(ParallelMode mode) {
     switch (mode) {
-    case ParallelMode::Leaf: return "winograd_leaf";
-    case ParallelMode::Outer: return "winograd_outer";
-    case ParallelMode::Dag: return "winograd_dag";
-    case ParallelMode::FusedDag: return "winograd_fused_dag";
+    case ParallelMode::Leaf: return "strassen_leaf";
+    case ParallelMode::Outer: return "strassen_outer";
+    case ParallelMode::Dag: return "strassen_dag";
+    case ParallelMode::FusedDag: return "strassen_fused_dag";
+    case ParallelMode::FlatCompare: return "flat-compare";
     }
     return "unknown";
 }
 
 template <int Depth>
-static void run_winograd(int size, const float* a, const float* b, float* c) {
-    strassen_winograd<Depth>(size, size, size, a, size, b, size, c, size);
+static void run_strassen(int size, const float* a, const float* b, float* c) {
+    strassen<Depth>(size, size, size, a, size, b, size, c, size);
 }
 
 template <int Depth>
-static void run_winograd_outer(int size, const float* a, const float* b, float* c) {
+static void run_strassen_outer(int size, const float* a, const float* b, float* c) {
     constexpr int minimum = 32 << Depth;
     const int row_parts = size / 2 >= minimum ? 2 : 1;
     const int column_parts = size / 4 >= minimum ? 4 : (size / 2 >= minimum ? 2 : 1);
@@ -33,164 +37,387 @@ static void run_winograd_outer(int size, const float* a, const float* b, float* 
     for (int row_tile = 0; row_tile < row_parts; ++row_tile) {
         for (int column_tile = 0; column_tile < column_parts; ++column_tile) {
             const int row = row_tile * rows, column = column_tile * columns;
-            strassen_winograd<Depth>(rows, columns, size, a + row, size,
+            strassen<Depth>(rows, columns, size, a + row, size,
                                       b + static_cast<size_t>(column) * size, size,
                                       c + static_cast<size_t>(column) * size + row, size);
         }
     }
 }
 
-struct ProductTask {
-    std::array<const float*, 4> a{};
-    std::array<const float*, 4> b{};
-    std::array<float*, 4> outputs{};
-    std::array<float, 8> scales{};
-    int a_count = 0, b_count = 0, output_count = 0;
-    float beta = 0.0f;
-    std::unique_ptr<float[]> storage;
-    float* product = nullptr;
-    int product_ld = 0;
-};
+struct ProductSet {
+    std::array<float*, 4> output;
+    strassen_detail::ProductBlocks blocks;
+    std::array<std::unique_ptr<float[]>, strassen_detail::ProductCount> storage;
+    int ldc;
 
-static void merge_products(int half, int ldc, const std::array<ProductTask, 7>& jobs,
-                           int begin, int end) {
-    // Products are in schedule() order: P1, P2, P6, P7, P5, P3, -P4.
-    for (int col = begin; col < end; ++col) {
-        const size_t dst = static_cast<size_t>(col) * ldc;
-        auto* c11 = jobs[0].outputs[0] + dst;
-        auto* c12 = jobs[0].outputs[1] + dst;
-        auto* c21 = jobs[0].outputs[2] + dst;
-        auto* c22 = jobs[0].outputs[3] + dst;
-        const auto* p1 = jobs[0].product + static_cast<size_t>(col) * jobs[0].product_ld;
-        // Four products are already in their destination quadrants. Read
-        // them before overwriting that element with the recombined result.
-        const auto* p2 = c11;
-        const auto* p3 = c12;
-        const auto* neg_p4 = c21;
-        const auto* p7 = c22;
-        const auto* p6 = jobs[2].product + static_cast<size_t>(col) * jobs[2].product_ld;
-        const auto* p5 = jobs[4].product + static_cast<size_t>(col) * jobs[4].product_ld;
-#pragma omp simd
-        for (int row = 0; row < half; ++row) {
-            const float u2 = p1[row] + p6[row];
-            const float u3 = u2 + p7[row];
-            c11[row] = p1[row] + p2[row];
-            c12[row] = (u2 + p5[row]) + p3[row];
-            c21[row] = u3 + neg_p4[row];
-            c22[row] = u3 + p5[row];
+    void initialize(int half, float* c, int ld, bool in_place) {
+        output = strassen_detail::quadrants(c, half, half, ld);
+        ldc = ld;
+        if (in_place)
+            blocks = strassen_detail::in_place_products(output, ld);
+    }
+
+    void allocate(int index, int size) {
+        auto& block = blocks[index];
+        if (!block.data) {
+            storage[index].reset(new float[static_cast<size_t>(size) * size]);
+            block = {storage[index].get(), size};
         }
     }
+
+    void merge(int half, int begin, int end) const {
+        strassen_detail::merge_products(half, begin, end, blocks, output, ldc);
+    }
+};
+
+struct ProductInputs {
+    std::unique_ptr<float[]> sum_a, sum_b;
+    const float* a;
+    const float* b;
+    int lda, ldb;
+};
+
+using InputQuadrants = std::array<const float*, 4>;
+
+static ProductInputs prepare_product(int index, int size, const InputQuadrants& qa, int lda,
+                                     const InputQuadrants& qb, int ldb) {
+    using namespace strassen_detail;
+    const auto [left, right] = schedule[index];
+    ProductInputs inputs{nullptr, nullptr, qa[left.first], qb[right.first], lda, ldb};
+    const size_t elements = static_cast<size_t>(size) * size;
+    if (left.operation != Combine::Copy) {
+        inputs.sum_a.reset(new float[elements]);
+        combine(size, size, qa, lda, left, inputs.sum_a.get());
+        inputs.a = inputs.sum_a.get();
+        inputs.lda = size;
+    }
+    if (right.operation != Combine::Copy) {
+        inputs.sum_b.reset(new float[elements]);
+        combine(size, size, qb, ldb, right, inputs.sum_b.get());
+        inputs.b = inputs.sum_b.get();
+        inputs.ldb = size;
+    }
+    return inputs;
 }
 
 template <int Depth, bool Fused>
-static void run_winograd_dag_node(int size, const float* a, int lda,
+static void run_strassen_dag_node(int size, const float* a, int lda,
                                   const float* b, int ldb, float* c, int ldc, int task_levels,
                                   bool root) {
     if constexpr (Depth == 1) {
-        strassen_winograd<1>(size, size, size, a, lda, b, ldb, c, ldc);
+        strassen<1>(size, size, size, a, lda, b, ldb, c, ldc);
     } else {
         if (task_levels == 0) {
-            strassen_winograd<Depth>(size, size, size, a, lda, b, ldb, c, ldc);
+            strassen<Depth>(size, size, size, a, lda, b, ldb, c, ldc);
             return;
         }
         const int half = size / 2;
-        std::array<ProductTask, 7> jobs;
-        int count = 0;
-        winograd_detail::schedule(size, size, size, a, lda, b, ldb, c, ldc,
-                                  [&](const auto& ap, const auto& bp, const auto& outputs,
-                                      const auto& scales, float beta) {
-            auto& job = jobs[count++];
-            job.a_count = static_cast<int>(ap.size());
-            job.b_count = static_cast<int>(bp.size());
-            job.output_count = static_cast<int>(outputs.size());
-            job.beta = beta;
-            std::copy(ap.begin(), ap.end(), job.a.begin());
-            std::copy(bp.begin(), bp.end(), job.b.begin());
-            std::copy(outputs.begin(), outputs.end(), job.outputs.begin());
-            std::copy(scales.begin(), scales.end(), job.scales.begin());
-        });
-        if constexpr (Fused) {
-            // P2, P3, -P4 and P7 can use C11, C12, C21 and C22 as storage.
-            constexpr std::array indices{1, 5, 6, 3};
-            for (size_t q = 0; q < indices.size(); ++q) {
-                jobs[indices[q]].product = jobs[0].outputs[q];
-                jobs[indices[q]].product_ld = ldc;
-            }
-        }
+        const auto qa = strassen_detail::quadrants(a, half, half, lda);
+        const auto qb = strassen_detail::quadrants(b, half, half, ldb);
+        ProductSet products{};
+        products.initialize(half, c, ldc, Fused);
 #pragma omp taskgroup
         {
-            for (int index = 0; index < 7; ++index) {
-#pragma omp task firstprivate(index) shared(jobs)
+            for (int index = 0; index < strassen_detail::ProductCount; ++index) {
+#pragma omp task firstprivate(index) shared(products)
                 {
-                    auto& job = jobs[index];
-                    std::unique_ptr<float[]> sum_a, sum_b;
-                    const float* lhs = job.a[0];
-                    const float* rhs = job.b[0];
-                    int left_stride = lda, right_stride = ldb;
-                    if (job.a_count > 1) {
-                        sum_a.reset(new float[static_cast<size_t>(half) * half]);
-                        winograd_detail::combine(half, half, job.a.data(), job.a_count,
-                                                 lda, job.scales.data(), sum_a.get());
-                        lhs = sum_a.get();
-                        left_stride = half;
-                    }
-                    if (job.b_count > 1) {
-                        sum_b.reset(new float[static_cast<size_t>(half) * half]);
-                        winograd_detail::combine(half, half, job.b.data(), job.b_count,
-                                                 ldb, job.scales.data() + job.a_count, sum_b.get());
-                        rhs = sum_b.get();
-                        right_stride = half;
-                    }
-                    if (!job.product) {
-                        job.storage.reset(new float[static_cast<size_t>(half) * half]);
-                        job.product = job.storage.get();
-                        job.product_ld = half;
-                    }
-                    run_winograd_dag_node<Depth - 1, Fused>(half, lhs, left_stride, rhs, right_stride,
-                                                            job.product, job.product_ld, task_levels - 1, false);
+                    auto inputs = prepare_product(index, half, qa, lda, qb, ldb);
+                    products.allocate(index, half);
+                    const auto [product, product_ld] = products.blocks[index];
+                    run_strassen_dag_node<Depth - 1, Fused>(half, inputs.a, inputs.lda, inputs.b,
+                                                            inputs.ldb, product, product_ld, task_levels - 1, false);
                 }
             }
         }
         if constexpr (Fused) {
             if (root) {
                 const int grain = std::max(1, half / (2 * omp_get_num_threads()));
-#pragma omp taskloop grainsize(1) shared(jobs)
+#pragma omp taskloop grainsize(1) shared(products)
                 for (int col = 0; col < half; col += grain)
-                    merge_products(half, ldc, jobs, col, std::min(col + grain, half));
-            } else {
-                merge_products(half, ldc, jobs, 0, half);
+                    products.merge(half, col, std::min(col + grain, half));
+                return;
             }
-        } else {
-            for (auto& job : jobs)
-                winograd_detail::writeback(half, half, job.product, job.outputs.data(),
-                                           job.output_count, ldc, job.beta);
         }
+        products.merge(half, 0, half);
     }
 }
 
 template <int Depth, bool Fused = false>
-static void run_winograd_dag(int size, const float* a, const float* b, float* c) {
+static void run_strassen_dag(int size, const float* a, const float* b, float* c) {
     if constexpr (Depth == 1 && Fused) {
         // No recursive products can become tasks at this depth.
-        run_winograd_outer<1>(size, a, b, c);
+        run_strassen_outer<1>(size, a, b, c);
         return;
     }
     // A second task level materializes 49 products. Keep the largest case bounded.
     const int task_levels = size >= 16384 ? 1 : 2;
 #pragma omp parallel num_threads(8)
 #pragma omp single
-    run_winograd_dag_node<Depth, Fused>(size, a, size, b, size, c, size, task_levels, true);
+    run_strassen_dag_node<Depth, Fused>(size, a, size, b, size, c, size, task_levels, true);
+}
+
+template <int Size, int Tile>
+struct FlatPlan {
+    struct Node {
+        int size;
+        int parent;
+        int slot;
+        int first_child;
+    };
+
+    static constexpr int leaf_count = [] {
+        int count = 1;
+        for (int size = Size; size > Tile; size /= 2)
+            count *= strassen_detail::ProductCount;
+        return count;
+    }();
+    static constexpr int internal_count = (leaf_count - 1) / (strassen_detail::ProductCount - 1);
+    static constexpr auto nodes = [] {
+        std::array<Node, internal_count + leaf_count> result{};
+        result[0] = {Size, -1, 0, 1};
+        for (int id = 1; id < static_cast<int>(result.size()); ++id) {
+            constexpr int children = strassen_detail::ProductCount;
+            const int parent = (id - 1) / children;
+            result[id] = {result[parent].size / 2, parent, (id - 1) % children,
+                          id < internal_count ? id * children + 1 : 0};
+        }
+        return result;
+    }();
+};
+
+struct FlatNodeState {
+    ProductSet products{};
+    ProductInputs inputs{};
+    int pending_children = strassen_detail::ProductCount;
+};
+
+// A shared LIFO favors finishing a subtree before opening more temporary matrices.
+// The queue mutex also publishes operand pointers and completed products to consumers.
+template <int Size, int Tile, int LeafDepth>
+static void run_flat(const float* a, const float* b, float* c) {
+    using Plan = FlatPlan<Size, Tile>;
+    static_assert(Size > Tile && (Tile >> LeafDepth) == 256);
+    constexpr int root_merge_parts = 16;
+    struct ReadyTask {
+        int id;
+        int merge_part; // -1 starts a node
+    };
+    std::vector<FlatNodeState> state(Plan::internal_count);
+    std::vector<ReadyTask> ready;
+    ready.reserve(Plan::nodes.size() + root_merge_parts);
+    std::mutex mutex;
+    std::condition_variable work_available;
+    int pending_root_merges = root_merge_parts;
+    bool done = false;
+    std::exception_ptr failure;
+
+    state[0].inputs = {nullptr, nullptr, a, b, Size, Size};
+    state[0].products.initialize(Size / 2, c, Size, true);
+    for (int i = strassen_detail::ProductCount - 1; i >= 0; --i)
+        ready.push_back({Plan::nodes[0].first_child + i, -1});
+
+#pragma omp parallel num_threads(8)
+    {
+        // Reuse leaf products after merge without touching the shared queue lock.
+        std::array<std::unique_ptr<float[]>, 8> leaf_buffers;
+        size_t leaf_buffer_count = 0;
+        for (;;) {
+            ReadyTask task;
+            {
+                std::unique_lock lock(mutex);
+                work_available.wait(lock, [&] { return done || !ready.empty(); });
+                if (done)
+                    break;
+                task = ready.back();
+                ready.pop_back();
+            }
+
+            const auto& node = Plan::nodes[task.id];
+            try {
+                if (task.merge_part >= 0) {
+                    auto& current = state[task.id];
+                    const int half = node.size / 2;
+                    if (task.id == 0) {
+                        const int cols = half / root_merge_parts;
+                        const int begin = task.merge_part * cols;
+                        current.products.merge(half, begin, begin + cols);
+                        std::lock_guard lock(mutex);
+                        if (--pending_root_merges == 0) {
+                            done = true;
+                            work_available.notify_all();
+                        }
+                        continue;
+                    }
+                    current.products.merge(half, 0, half);
+                    for (auto& storage : current.products.storage) {
+                        if constexpr (LeafDepth == 0) {
+                            if (half == Tile && storage && leaf_buffer_count < leaf_buffers.size()) {
+                                leaf_buffers[leaf_buffer_count++] = std::move(storage);
+                                continue;
+                            }
+                        }
+                        storage.reset();
+                    }
+                    current.inputs.sum_a.reset();
+                    current.inputs.sum_b.reset();
+                } else {
+                    auto& parent = state[node.parent];
+                    auto& products = parent.products;
+                    auto& block = products.blocks[node.slot];
+                    const auto& operands = parent.inputs;
+                    const auto qa = strassen_detail::quadrants(operands.a, node.size, node.size, operands.lda);
+                    const auto qb = strassen_detail::quadrants(operands.b, node.size, node.size, operands.ldb);
+                    if (node.first_child != 0) {
+                        auto inputs = prepare_product(node.slot, node.size, qa, operands.lda, qb, operands.ldb);
+                        products.allocate(node.slot, node.size);
+                        auto& current = state[task.id];
+                        current.products.initialize(node.size / 2, block.data, block.ld, true);
+                        current.inputs = std::move(inputs);
+                        {
+                            std::lock_guard lock(mutex);
+                            for (int i = strassen_detail::ProductCount - 1; i >= 0; --i)
+                                ready.push_back({node.first_child + i, -1});
+                        }
+                        work_available.notify_all();
+                        continue;
+                    }
+                    if constexpr (LeafDepth == 0) {
+                        if (!block.data && leaf_buffer_count != 0) {
+                            auto& storage = products.storage[node.slot];
+                            storage = std::move(leaf_buffers[--leaf_buffer_count]);
+                            block = {storage.get(), Tile};
+                        }
+                        products.allocate(node.slot, Tile);
+                        strassen_detail::multiply_product_256(node.slot, qa, operands.lda, qb, operands.ldb, block);
+                    } else {
+                        auto inputs = prepare_product(node.slot, Tile, qa, operands.lda, qb, operands.ldb);
+                        products.allocate(node.slot, Tile);
+                        strassen<LeafDepth>(Tile, Tile, Tile, inputs.a, inputs.lda, inputs.b,
+                                            inputs.ldb, block.data, block.ld);
+                    }
+                }
+
+                {
+                    std::lock_guard lock(mutex);
+                    if (--state[node.parent].pending_children == 0) {
+                        if (node.parent == 0) {
+                            for (int part = 0; part < root_merge_parts; ++part)
+                                ready.push_back({0, part});
+                            work_available.notify_all();
+                        } else {
+                            ready.push_back({node.parent, 0});
+                            work_available.notify_one();
+                        }
+                    }
+                }
+            } catch (...) {
+                std::lock_guard lock(mutex);
+                if (!failure)
+                    failure = std::current_exception();
+                done = true;
+                work_available.notify_all();
+            }
+        }
+    }
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
+template <int Size, int Depth>
+static void run_flat_method(int method, const float* a, const float* b, float* c) {
+    if (method == 1)
+        run_strassen_dag<Depth, true>(Size, a, b, c);
+    else if (method == 2)
+        run_flat<Size, 512, 1>(a, b, c);
+    else
+        run_flat<Size, 256, 0>(a, b, c);
+}
+
+static int flat_depth(int size) {
+    int depth = 0;
+    for (; size > 256; size /= 2)
+        ++depth;
+    return depth;
+}
+
+static void benchmark_flat(int size, Sgemm openblas, const float* a, const float* b, float* c,
+                           const std::vector<std::pair<int, int>>& points,
+                           const std::vector<double>& expected, const std::vector<double>& tolerance) {
+    const int depth = flat_depth(size);
+    const size_t count = static_cast<size_t>(size) * size;
+    constexpr const char* names[]{"openblas", "strassen_fused_dag", "flat512", "flat256"};
+    const auto run = [&](int method) {
+        if (method == 0) {
+            openblas(102, 111, 111, size, size, size, 1.0f, a, size, b, size, 0.0f, c, size);
+            return;
+        }
+        switch (size) {
+        case 1024: run_flat_method<1024, 2>(method, a, b, c); break;
+        case 2048: run_flat_method<2048, 3>(method, a, b, c); break;
+        case 4096: run_flat_method<4096, 4>(method, a, b, c); break;
+        case 8192: run_flat_method<8192, 5>(method, a, b, c); break;
+        default: throw std::runtime_error("Unsupported flat-compare size");
+        }
+    };
+    const auto measure = [&](int method, int repeats) {
+        const auto start = Clock::now();
+        for (int i = 0; i < repeats; ++i)
+            run(method);
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count() / repeats;
+    };
+    int repeats[4];
+    double max_error[4]{};
+    double times[4][4];
+    for (int method = 0; method < 4; ++method) {
+        std::fill_n(c, count, std::numeric_limits<float>::quiet_NaN());
+        const double warm_ms = measure(method, 1);
+        repeats[method] = std::clamp(static_cast<int>(50.0 / warm_ms), 1, 100);
+        for (size_t i = 0; i < points.size(); ++i) {
+            const auto [row, col] = points[i];
+            const double error = std::abs(c[static_cast<size_t>(col) * size + row] - expected[i]);
+            if (!(error <= tolerance[i])) {
+                std::fprintf(stderr, "%s failed size=%d at (%d,%d): error=%g tolerance=%g\n",
+                             names[method], size, row, col, error, tolerance[i]);
+                throw std::runtime_error("Flat comparison failed the double precision reference check");
+            }
+            max_error[method] = std::max(max_error[method], error);
+        }
+        std::printf("# checked %d,%s\n", size, names[method]);
+        std::fflush(stdout);
+    }
+    // Each method takes every position once. The adjacent pairs also run in both orders.
+    constexpr int order[4][4]{{0,1,3,2}, {1,2,0,3}, {2,3,1,0}, {3,0,2,1}};
+    for (int batch = 0; batch < 4; ++batch) {
+        for (int method : order[batch]) {
+            times[method][batch] = measure(method, repeats[method]);
+            std::printf("# batch,%d,%s,%d,%.6f\n", size, names[method], batch + 1, times[method][batch]);
+            std::fflush(stdout);
+        }
+    }
+    double baseline_ms = 0;
+    for (int method = 0; method < 4; ++method) {
+        auto& samples = times[method];
+        std::sort(samples, samples + 4);
+        const double median = (samples[1] + samples[2]) / 2;
+        if (method == 0)
+            baseline_ms = median;
+        const double gflops = 2.0 * size * size * size / (1e6 * median);
+        std::printf("%d,%s,%d,4,%d,%.6f,%.6f,%.6f,%.3f,%.4f,%.4g,PASS\n",
+                    size, names[method], method == 0 ? 0 : depth, repeats[method],
+                    median, samples[0], samples[3], gflops, baseline_ms / median, max_error[method]);
+    }
+    std::fflush(stdout);
 }
 
 static void run_method(int depth, int size, Sgemm openblas, ParallelMode mode,
                        const float* a, const float* b, float* c) {
     switch (depth) {
     case 0: openblas(102, 111, 111, size, size, size, 1.0f, a, size, b, size, 0.0f, c, size); break;
-#define RUN_DEPTH(D) case D: if (size <= 256) run_winograd<D>(size, a, b, c); \
-                         else if (mode == ParallelMode::Outer) run_winograd_outer<D>(size, a, b, c); \
-                         else if (mode == ParallelMode::Dag) run_winograd_dag<D>(size, a, b, c); \
-                         else if (mode == ParallelMode::FusedDag) run_winograd_dag<D, true>(size, a, b, c); \
-                         else run_winograd<D>(size, a, b, c); break
+#define RUN_DEPTH(D) case D: if (size <= 256) run_strassen<D>(size, a, b, c); \
+                         else if (mode == ParallelMode::Outer) run_strassen_outer<D>(size, a, b, c); \
+                         else if (mode == ParallelMode::Dag) run_strassen_dag<D>(size, a, b, c); \
+                         else if (mode == ParallelMode::FusedDag) run_strassen_dag<D, true>(size, a, b, c); \
+                         else run_strassen<D>(size, a, b, c); break
     RUN_DEPTH(1);
     RUN_DEPTH(2);
     RUN_DEPTH(3);
@@ -200,7 +427,7 @@ static void run_method(int depth, int size, Sgemm openblas, ParallelMode mode,
     RUN_DEPTH(7);
     RUN_DEPTH(8);
 #undef RUN_DEPTH
-    default: throw std::runtime_error("Unsupported Winograd depth");
+    default: throw std::runtime_error("Unsupported Strassen depth");
     }
 }
 
@@ -235,6 +462,10 @@ static void benchmark_size(int size, Sgemm openblas, int only_depth, ParallelMod
         tolerance[i] = 2e-5 + 1e-5 * magnitude;
     }
 
+    if (mode == ParallelMode::FlatCompare) {
+        benchmark_flat(size, openblas, a.get(), b.get(), c.get(), points, expected, tolerance);
+        return;
+    }
     int max_depth = 0;
     for (int limit = size / 32; limit > 1 && max_depth < 8; limit /= 2)
         ++max_depth;
@@ -296,7 +527,7 @@ static void benchmark_size(int size, Sgemm openblas, int only_depth, ParallelMod
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc < 2 || argc > 6)
-            throw std::runtime_error("Usage: benchmark_sw8 DLL [max_size [start_size [only_depth [leaf|outer|dag|fused-dag]]]]");
+            throw std::runtime_error("Usage: benchmark_sw8 DLL [max_size [start_size [only_depth [leaf|outer|dag|fused-dag|flat-compare]]]]");
         int max_size = 16384;
         int start_size = 256;
         int only_depth = -1;
@@ -329,9 +560,14 @@ int wmain(int argc, wchar_t** argv) {
                 mode = ParallelMode::FusedDag;
             else if (std::wcscmp(argv[5], L"leaf") == 0)
                 mode = ParallelMode::Leaf;
+            else if (std::wcscmp(argv[5], L"flat-compare") == 0)
+                mode = ParallelMode::FlatCompare;
             else
-                throw std::runtime_error("mode must be leaf, outer, dag, or fused-dag");
+                throw std::runtime_error("mode must be leaf, outer, dag, fused-dag or flat-compare");
         }
+        if (mode == ParallelMode::FlatCompare &&
+            (start_size < 1024 || max_size > 8192 || (only_depth != -1 && only_depth != flat_depth(start_size))))
+            throw std::runtime_error("flat-compare supports sizes 1024..8192 and chooses depth for 256-wide products");
         omp_set_dynamic(0);
         omp_set_num_threads(8);
         omp_set_max_active_levels(1);

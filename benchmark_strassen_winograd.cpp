@@ -1,12 +1,12 @@
 #include "benchmark_support.hpp"
-#include "strassen_winograd.hpp"
+#include "strassen.hpp"
 
 #ifndef WINOGRAD_DEPTH
 #define WINOGRAD_DEPTH 1
 #endif
 
-constexpr int winograd_depth = WINOGRAD_DEPTH;
-constexpr int dimension_multiple = 32 << winograd_depth;
+constexpr int strassen_depth = WINOGRAD_DEPTH;
+constexpr int dimension_multiple = 32 << strassen_depth;
 
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
            float beta, float* C, int ldc);
@@ -21,7 +21,7 @@ void benchmark(Shape shape) {
         if (method == 0)
             sgemm('N', 'N', m, n, k, 1.0f, a.get(), m, b.get(), k, 0.0f, c.get(), m);
         else
-            strassen_winograd<winograd_depth>(m, n, k, a.get(), m, b.get(), k, c.get(), m);
+            strassen<strassen_depth>(m, n, k, a.get(), m, b.get(), k, c.get(), m);
     };
 
     std::mt19937 rng(12345);
@@ -54,7 +54,7 @@ void benchmark(Shape shape) {
         tolerance[i] = 2e-5 + 1e-5 * magnitude;
     }
 
-    constexpr const char* methods[] = {"sgemm", "winograd"};
+    constexpr const char* methods[] = {"sgemm", "strassen"};
     double errors[2]{};
     for (int i = 0; i < 2; ++i) {
         std::fill_n(c.get(), output_count, std::numeric_limits<float>::quiet_NaN());
@@ -127,10 +127,10 @@ int wmain(int argc, wchar_t** argv) {
             return s.m % dimension_multiple || s.n % dimension_multiple || s.k % dimension_multiple;
         }), shapes.end());
         if (shapes.empty())
-            throw std::runtime_error("Supply M, N and K for this Winograd depth");
+            throw std::runtime_error("Supply M, N and K for this Strassen depth");
         pin_to_fastest_core();
-        std::printf("# FP32 column-major C=A*B, single thread; Winograd depth=%d\n", winograd_depth);
-        std::puts("# Leaves use the generic fused kernel. Workspace allocation, packing and writeback are timed.");
+        std::printf("# FP32 column-major C=A*B, single thread; Strassen depth=%d\n", strassen_depth);
+        std::puts("# Workspace allocation, packing and balanced recombination are timed.");
         std::puts("# GFLOPS use the equivalent full SGEMM operation count 2*M*N*K");
         std::puts("m,n,k,method,batches,repeats,median_ms,min_ms,max_ms,effective_gflops,speedup_vs_sgemm,reference_points,max_sample_abs_error");
         for (const Shape shape : shapes)

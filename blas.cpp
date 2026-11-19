@@ -1,17 +1,16 @@
 #include <algorithm>
 #include <immintrin.h>
 #include <math.h>
-#include <memory>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <type_traits>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-#include "strassen_winograd.hpp"
+#include "strassen.hpp"
 
 
 #define HPLAI_INDEX2D(PTR, R, C, LDIM) (((PTR) + (R)) + sizeof(char) * (C) / sizeof(char) * (LDIM))
@@ -19,16 +18,7 @@
 #define B(i, j) *HPLAI_INDEX2D(B, (i), (j), ldb)
 #define C(i, j) *HPLAI_INDEX2D(C, (i), (j), ldc)
 
-static inline void add_product(float* dst, __m256 product, float beta) {
-    if (beta != 0.0f) {
-        const __m256 previous = _mm256_loadu_ps(dst);
-        product = beta == 1.0f ? _mm256_add_ps(product, previous)
-                              : _mm256_fmadd_ps(_mm256_set1_ps(beta), previous, product);
-    }
-    _mm256_storeu_ps(dst, product);
-}
-
-enum class GemmMode { Plain, Fused, PackedC };
+enum class GemmMode { Plain, Accumulate };
 
 template <int Columns, GemmMode Mode = GemmMode::Plain, int OutputCount>
 static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_stride, const float* b, int ldb,
@@ -37,7 +27,7 @@ static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_st
     __m256 top[Columns], bottom[Columns];
 #pragma GCC unroll 6
     for (int col = 0; col < Columns; ++col) {
-        if (Mode == GemmMode::Fused || beta == 0.0f) {
+        if (beta == 0.0f) {
             top[col] = _mm256_setzero_ps();
             bottom[col] = _mm256_setzero_ps();
         } else {
@@ -68,13 +58,8 @@ static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_st
         const size_t offset = tile_offset + static_cast<size_t>(col) * ldc;
         for (int out = 0; out < OutputCount; ++out) {
             float* dst = outputs[out] + offset;
-            if constexpr (Mode == GemmMode::Fused) {
-                add_product(dst, top[col], beta);
-                add_product(dst + 8, bottom[col], beta);
-            } else {
-                _mm256_storeu_ps(dst, top[col]);
-                _mm256_storeu_ps(dst + 8, bottom[col]);
-            }
+            _mm256_storeu_ps(dst, top[col]);
+            _mm256_storeu_ps(dst + 8, bottom[col]);
         }
     }
 }
@@ -139,195 +124,178 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
     }
 }
 
-// Compute one output tile across all K panels. The packing buffers belong to this tile.
-template <int KC, bool PackC, int TileColumns, int input_nums_A, int input_nums_B, int output_nums>
-static void sgemm_fused_tile(int j, int tile_cols, int row_begin, int row_end, int k,
-                             const float* const (&A)[input_nums_A], int lda, const __m256* a_scales,
-                             const float* const (&B)[input_nums_B], int ldb, const __m256* b_scales,
-                             float beta, float* const (&C)[output_nums], int ldc) {
+namespace strassen_detail {
+
+using InputQuadrants = std::array<const float*, 4>;
+
+template <Combine Operation>
+static inline __m256 pack_operand(const float* first, const float* second, size_t offset) {
+    const auto left = _mm256_loadu_ps(first + offset);
+    if constexpr (Operation == Combine::Copy)
+        return left;
+    else if constexpr (Operation == Combine::Add)
+        return _mm256_add_ps(left, _mm256_loadu_ps(second + offset));
+    else
+        return _mm256_sub_ps(left, _mm256_loadu_ps(second + offset));
+}
+
+template <int KC, int TileColumns, Combine AOp, Combine BOp>
+static void product_tile(int m, int n, int k, const float* a1, const float* a2, int lda,
+                         const float* b1, const float* b2, int ldb, ProductBlock result) {
     constexpr int tile_m = 32;
     const __m256 one = _mm256_set1_ps(1.0f);
     alignas(64) float packed_a[KC * tile_m];
     alignas(64) float packed_b[KC * TileColumns];
-    std::unique_ptr<float[]> packed_c;
-    if constexpr (PackC)
-        packed_c.reset(new float[static_cast<size_t>(row_end - row_begin) * TileColumns]);
-    float* const product[] = {packed_c.get()};
+    float* const outputs[] = {result.data};
 
-    int p = 0;
-    do {
+    for (int p = 0; p < k; p += KC) {
         const int kb = std::min(KC, k - p);
-        const float chunk_beta = p == 0 ? beta : 1.0f;
-        // Reuse this B panel for all output row blocks.
-        for (int col = 0; col < tile_cols; ++col) {
-            const size_t col_offset = static_cast<size_t>(j + col) * ldb + p;
+        const float beta = p == 0 ? 0.0f : 1.0f;
+        for (int col = 0; col < n; ++col) {
+            const auto offset = static_cast<size_t>(col) * ldb + p;
             for (int kk = 0; kk < kb; kk += 8) {
-                __m256 value = _mm256_setzero_ps();
-#pragma GCC unroll 8
-                for (int input = 0; input < input_nums_B; ++input)
-                    value = _mm256_fmadd_ps(b_scales[input], _mm256_loadu_ps(B[input] + col_offset + kk), value);
+                const auto value = pack_operand<BOp>(b1, b2, offset + kk);
                 _mm256_storeu_ps(packed_b + col * KC + kk, value);
             }
         }
-        for (int i = row_begin; i < row_end; i += tile_m) {
+        for (int i = 0; i < m; i += tile_m) {
             for (int kk = 0; kk < kb; ++kk) {
-                const size_t col_offset = static_cast<size_t>(p + kk) * lda + i;
+                const auto offset = static_cast<size_t>(p + kk) * lda + i;
                 for (int row = 0; row < tile_m; row += 8) {
-                    __m256 value = _mm256_setzero_ps();
-#pragma GCC unroll 8
-                    for (int input = 0; input < input_nums_A; ++input)
-                        value = _mm256_fmadd_ps(a_scales[input], _mm256_loadu_ps(A[input] + col_offset + row), value);
+                    const auto value = pack_operand<AOp>(a1, a2, offset + row);
                     _mm256_storeu_ps(packed_a + kk * tile_m + row, value);
                 }
             }
-            for (int col = 0; col < tile_cols; col += 6) {
-                const int columns = std::min(6, tile_cols - col);
-                const float* b = packed_b + col * KC;
-                if constexpr (PackC) {
-                    const size_t offset = static_cast<size_t>(i - row_begin) * TileColumns + col * tile_m;
-                    update_32xn<GemmMode::PackedC>(columns, kb, one, packed_a, tile_m, b, KC,
-                                                   p == 0 ? 0.0f : 1.0f, product, tile_m, offset);
-                } else {
-                    const size_t offset = static_cast<size_t>(j + col) * ldc + i;
-                    update_32xn<GemmMode::Fused>(columns, kb, one, packed_a, tile_m, b, KC,
-                                                 chunk_beta, C, ldc, offset);
-                }
-            }
-        }
-        p += kb;
-    } while (p < k);
-
-    if constexpr (PackC) {
-        for (int col = 0; col < tile_cols; ++col) {
-            const size_t c_col = static_cast<size_t>(j + col) * ldc;
-            for (int i = row_begin; i < row_end; i += tile_m) {
-                const float* src = product[0] + static_cast<size_t>(i - row_begin) * TileColumns + col * tile_m;
-                for (int row = 0; row < tile_m; row += 8) {
-                    const __m256 value = _mm256_loadu_ps(src + row);
-                    for (float* dst : C)
-                        add_product(dst + c_col + i + row, value, beta);
-                }
+            for (int col = 0; col < n; col += 6) {
+                const int columns = std::min(6, n - col);
+                const auto offset = static_cast<size_t>(col) * result.ld + i;
+                update_32xn<GemmMode::Accumulate>(columns, kb, one, packed_a, tile_m, packed_b + col * KC,
+                                                  KC, beta, outputs, result.ld, offset);
             }
         }
     }
 }
 
-// alphas holds the A coefficients followed by the B coefficients.
-// Each disjoint output receives beta*C + P. M, N and K are multiples of 32.
-template <int KC, int input_nums_A, int input_nums_B, int output_nums, bool PackC = false>
-static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
-                          const float* const (&A)[input_nums_A], int lda,
-                          const float* const (&B)[input_nums_B], int ldb, float beta,
-                          float* const (&C)[output_nums], int ldc) {
-    static_assert(KC > 0 && KC % 8 == 0);
-    static_assert(input_nums_A > 0 && input_nums_B > 0 && output_nums > 0);
-    constexpr int tile_n = PackC ? 144 : 48;
-    if (m == 0 || n == 0 || (k == 0 && beta == 1.0f))
-        return;
+template <int KC, int TileColumns, std::size_t Index>
+static void run_product(int m, int n, int k, const InputQuadrants& a, int lda,
+                        const InputQuadrants& b, int ldb, ProductBlock result) {
+    constexpr auto left = schedule[Index].a;
+    constexpr auto right = schedule[Index].b;
+    product_tile<KC, TileColumns, left.operation, right.operation>(
+        m, n, k, a[left.first], a[left.second], lda, b[right.first], b[right.second], ldb, result);
+}
 
-    __m256 a_scales[input_nums_A], b_scales[input_nums_B];
-    for (int i = 0; i < input_nums_A; ++i)
-        a_scales[i] = _mm256_broadcast_ss(alphas[i]);
-    for (int i = 0; i < input_nums_B; ++i)
-        b_scales[i] = _mm256_broadcast_ss(alphas[input_nums_A + i]);
+template <int KC, int TileColumns, std::size_t... Index>
+static constexpr auto product_kernels(std::index_sequence<Index...>) {
+    return std::array{&run_product<KC, TileColumns, Index>...};
+}
 
+void multiply_product_256(int index, const InputQuadrants& a, int lda, const InputQuadrants& b,
+                          int ldb, ProductBlock result) {
+    // Pack the full K dimension once and write directly from registers.
+    constexpr auto kernels = product_kernels<256, 256>(std::make_index_sequence<ProductCount>{});
+    kernels[index](256, 256, 256, a, lda, b, ldb, result);
+}
+
+void merge_products(int rows, int begin_col, int end_col, const ProductBlocks& products,
+                    const std::array<float*, 4>& c, int ldc) {
+    for (int col = begin_col; col < end_col; ++col) {
+        const auto offset = static_cast<size_t>(col) * ldc;
+        std::array<const float*, ProductCount> src;
+        for (std::size_t i = 0; i < src.size(); ++i)
+            src[i] = products[i].data + static_cast<size_t>(col) * products[i].ld;
+        for (int row = 0; row < rows; row += 8) {
+            const auto m1 = _mm256_loadu_ps(src[M1] + row);
+            const auto m2 = _mm256_loadu_ps(src[M2] + row);
+            const auto m3 = _mm256_loadu_ps(src[M3] + row);
+            const auto m4 = _mm256_loadu_ps(src[M4] + row);
+            const auto m5 = _mm256_loadu_ps(src[M5] + row);
+            const auto m6 = _mm256_loadu_ps(src[M6] + row);
+            const auto m7 = _mm256_loadu_ps(src[M7] + row);
+            // Pair the four-term sums and read every product before overwriting C.
+            const auto c11 = _mm256_add_ps(_mm256_add_ps(m1, m4), _mm256_sub_ps(m7, m5));
+            const auto c22 = _mm256_add_ps(_mm256_sub_ps(m1, m2), _mm256_add_ps(m3, m6));
+            _mm256_storeu_ps(c[Q11] + offset + row, c11);
+            _mm256_storeu_ps(c[Q12] + offset + row, _mm256_add_ps(m3, m5));
+            _mm256_storeu_ps(c[Q21] + offset + row, _mm256_add_ps(m2, m4));
+            _mm256_storeu_ps(c[Q22] + offset + row, c22);
+        }
+    }
+}
+
+template <Combine Operation>
+static void combine_blocks(int rows, int cols, const float* first, const float* second, int ld, float* dst) {
+    for (int col = 0; col < cols; ++col) {
+        const auto offset = static_cast<size_t>(col) * ld;
+        auto* packed = dst + static_cast<size_t>(col) * rows;
+        for (int row = 0; row < rows; row += 8)
+            _mm256_storeu_ps(packed + row, pack_operand<Operation>(first, second, offset + row));
+    }
+}
+
+void combine(int rows, int cols, const InputQuadrants& source, int ld, Operand operand, float* dst) {
+    const float* first = source[operand.first];
+    const float* second = source[operand.second];
+    if (operand.operation == Combine::Add)
+        combine_blocks<Combine::Add>(rows, cols, first, second, ld, dst);
+    else
+        combine_blocks<Combine::Subtract>(rows, cols, first, second, ld, dst);
+}
+
+template <int KC, int TileColumns, int TileRows>
+static void leaf_tile(int rows, int cols, int k, const InputQuadrants& a, int lda, int row,
+                      const InputQuadrants& b, int ldb, int col, const std::array<float*, 4>& c, int ldc) {
+    constexpr auto kernels = product_kernels<KC, TileColumns>(std::make_index_sequence<ProductCount>{});
+    alignas(64) float scratch[3 * TileRows * TileColumns];
+    auto qa = a;
+    auto qb = b;
+    auto qc = c;
+    for (auto& ptr : qa) ptr += row;
+    for (auto& ptr : qb) ptr += static_cast<size_t>(col) * ldb;
+    for (auto& ptr : qc) ptr += row + static_cast<size_t>(col) * ldc;
+    const auto products = workspace_products(qc, ldc, scratch, rows, cols);
+    for (std::size_t i = 0; i < kernels.size(); ++i)
+        kernels[i](rows, cols, k, qa, lda, qb, ldb, products[i]);
+    merge_products(rows, 0, cols, products, qc, ldc);
+}
+
+template <int KC, int TileColumns, int TileRows>
+static void leaf_products(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
+                          float* c, int ldc) {
+    const int mh = m / 2, nh = n / 2, kh = k / 2;
+    const auto qa = quadrants(a, mh, kh, lda);
+    const auto qb = quadrants(b, kh, nh, ldb);
+    const auto qc = quadrants(c, mh, nh, ldc);
 #ifdef _OPENMP
-    // Leaves inside outer tasks run serially.
-    if (m >= 512 && n >= 512 && k >= 512 && !omp_in_parallel() && omp_get_max_threads() > 1) {
-        constexpr int target_tiles = 16;
-        const int column_tiles = (n + tile_n - 1) / tile_n;
-        const int wanted_row_tiles = std::min(m / 32, (target_tiles + column_tiles - 1) / column_tiles);
-        const int tile_rows = ((m + wanted_row_tiles - 1) / wanted_row_tiles + 31) / 32 * 32;
+    // Each worker owns its tile workspace. Leaves inside outer tasks run serially.
+    if (mh >= 512 && nh >= 512 && kh >= 512 && !omp_in_parallel() && omp_get_max_threads() > 1) {
 #pragma omp parallel for collapse(2) schedule(static)
-        for (int j = 0; j < n; j += tile_n) {
-            for (int i = 0; i < m; i += tile_rows) {
-                sgemm_fused_tile<KC, PackC, tile_n>(j, std::min(tile_n, n - j), i, std::min(m, i + tile_rows),
-                                                    k, A, lda, a_scales, B, ldb, b_scales, beta, C, ldc);
+        for (int col = 0; col < nh; col += TileColumns) {
+            for (int row = 0; row < mh; row += TileRows) {
+                leaf_tile<KC, TileColumns, TileRows>(std::min(TileRows, mh - row), std::min(TileColumns, nh - col),
+                                                    kh, qa, lda, row, qb, ldb, col, qc, ldc);
             }
         }
         return;
     }
 #endif
-    for (int j = 0; j < n; j += tile_n) {
-        sgemm_fused_tile<KC, PackC, tile_n>(j, std::min(tile_n, n - j), 0, m,
-                                            k, A, lda, a_scales, B, ldb, b_scales, beta, C, ldc);
+    for (int col = 0; col < nh; col += TileColumns) {
+        for (int row = 0; row < mh; row += TileRows) {
+            leaf_tile<KC, TileColumns, TileRows>(std::min(TileRows, mh - row), std::min(TileColumns, nh - col),
+                                                kh, qa, lda, row, qb, ldb, col, qc, ldc);
+        }
     }
-}
-
-template <int KC, int input_nums_A = 2, int input_nums_B = 2, int output_nums = 2, bool PackC = false>
-static void sgemm_fuse_nn(int m, int n, int k, const float* const* alphas,
-                          const float* A1, const float* A2, int lda, const float* B1, const float* B2,
-                          int ldb, float beta, float* C1, float* C2, int ldc) {
-    static_assert(input_nums_A == 2 && input_nums_B == 2 && output_nums == 2);
-    const float* a[] = {A1, A2};
-    const float* b[] = {B1, B2};
-    float* c[] = {C1, C2};
-    sgemm_fuse_nn<KC, 2, 2, 2, PackC>(m, n, k, alphas, a, lda, b, ldb, beta, c, ldc);
-}
-
-namespace winograd_detail {
-
-template <int KC, bool PackC>
-static void leaf_products(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
-    const int mh = m / 2, nh = n / 2, kh = k / 2;
-    schedule(m, n, k, a, lda, b, ldb, c, ldc, [&](const auto& ap, const auto& bp,
-                                                  const auto& outputs, const auto& scales, float beta) {
-        constexpr int AC = std::tuple_size_v<std::decay_t<decltype(ap)>>;
-        constexpr int BC = std::tuple_size_v<std::decay_t<decltype(bp)>>;
-        constexpr int CC = std::tuple_size_v<std::decay_t<decltype(outputs)>>;
-        const float* left[AC];
-        const float* right[BC];
-        float* dest[CC];
-        const float* alphas[AC + BC];
-        std::copy(ap.begin(), ap.end(), left);
-        std::copy(bp.begin(), bp.end(), right);
-        std::copy(outputs.begin(), outputs.end(), dest);
-        for (int i = 0; i < AC + BC; ++i)
-            alphas[i] = &scales[i];
-        sgemm_fuse_nn<KC, AC, BC, CC, PackC>(mh, nh, kh, alphas, left, lda, right, ldb, beta, dest, ldc);
-    });
 }
 
 void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
-    if (k <= 256)
-        leaf_products<32, false>(m, n, k, a, lda, b, ldb, c, ldc);
-    else if (m >= 1024 && n >= 1024 && k >= 1024)
-        leaf_products<64, true>(m, n, k, a, lda, b, ldb, c, ldc);
-    else
-        leaf_products<8, true>(m, n, k, a, lda, b, ldb, c, ldc);
-}
-
-void combine(int rows, int cols, const float* const* inputs, int count, int ld,
-             const float* scales, float* dst) {
-    // Each Winograd operand has at most four terms.
-    __m256 factors[4];
-    for (int i = 0; i < count; ++i)
-        factors[i] = _mm256_set1_ps(scales[i]);
-    for (int col = 0; col < cols; ++col) {
-        const size_t offset = static_cast<size_t>(col) * ld;
-        float* packed = dst + static_cast<size_t>(col) * rows;
-        for (int row = 0; row < rows; row += 8) {
-            __m256 value = _mm256_setzero_ps();
-            for (int i = 0; i < count; ++i)
-                value = _mm256_fmadd_ps(factors[i], _mm256_loadu_ps(inputs[i] + offset + row), value);
-            _mm256_storeu_ps(packed + row, value);
-        }
+    if (k <= 256) {
+        leaf_products<32, 48, 128>(m, n, k, a, lda, b, ldb, c, ldc);
+    } else {
+        leaf_products<64, 144, 128>(m, n, k, a, lda, b, ldb, c, ldc);
     }
 }
 
-void writeback(int m, int n, const float* product, float* const* outputs, int count, int ldc, float beta) {
-    for (int col = 0; col < n; ++col) {
-        const float* src = product + static_cast<size_t>(col) * m;
-        const size_t offset = static_cast<size_t>(col) * ldc;
-        for (int row = 0; row < m; row += 8) {
-            const __m256 value = _mm256_loadu_ps(src + row);
-            for (int i = 0; i < count; ++i)
-                add_product(outputs[i] + offset + row, value, beta);
-        }
-    }
-}
-
-} // namespace winograd_detail
+} // namespace strassen_detail
 
 // The caller supplies M, N and K as multiples of 32.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,

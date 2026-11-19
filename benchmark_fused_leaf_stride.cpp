@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen_winograd.hpp"
+#include "strassen.hpp"
 
 #include <cstring>
 
@@ -18,7 +18,7 @@ void benchmark_leaf(int leaf_size, int ld) {
     }
 
     const auto run = [&] {
-        winograd_detail::leaf(size, size, size, a.get(), ld, b.get(), ld, c.get(), ld);
+        strassen_detail::leaf(size, size, size, a.get(), ld, b.get(), ld, c.get(), ld);
     };
     run();
     double max_error = 0.0;
@@ -60,8 +60,8 @@ int main(int argc, char** argv) {
         if (argc > 2 || (argc == 2 && std::strcmp(argv[1], "reverse") != 0))
             throw std::runtime_error("Usage: benchmark_fused_leaf_stride [reverse]");
         pin_to_fastest_core();
-        std::puts("# One full Winograd leaf: seven fused multi-input/output products; FP32 column-major, single thread");
-        std::puts("# KC=8/PackedC for 256^3 products; KC=64/PackedC for 512^3 products");
+        std::puts("# One Strassen level: seven products with fused operand packing; FP32 column-major, single thread");
+        std::puts("# KC=64 for 256^3 and 512^3 products");
         std::puts("leaf_size,parent_size,ld,batches,repeats,median_ms,min_ms,max_ms,max_sample_abs_error");
         for (int leaf_size : {256, 512}) {
             std::array<int, 3> strides{2 * leaf_size, 8192, 16384};

@@ -1,13 +1,16 @@
 #include "benchmark_support.hpp"
-#include "strassen_winograd.hpp"
+#include "strassen.hpp"
+
+#include <string_view>
 
 using Sgemm = void (*)(int, int, int, int, int, int, float, const float*, int,
                        const float*, int, float, float*, int);
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 2)
-            throw std::runtime_error("Usage: benchmark_single_8192 OpenBLAS_DLL");
+        if (argc < 2 || argc > 3 || (argc == 3 && std::wstring_view(argv[2]) != L"imbalanced"))
+            throw std::runtime_error("Usage: benchmark_single_8192 OpenBLAS_DLL [imbalanced]");
+        const bool imbalanced = argc == 3;
         pin_to_fastest_core();
         SetEnvironmentVariableW(L"OPENBLAS_NUM_THREADS", L"1");
         const HMODULE library = LoadLibraryW(argv[1]);
@@ -33,18 +36,33 @@ int wmain(int argc, wchar_t** argv) {
             a[i] = random(rng);
             b[i] = random(rng);
         }
+        if (imbalanced) {
+            // Reciprocal powers of two leave each exact dot-product term unchanged.
+            for (int p = 0; p < size; ++p) {
+                const float scale_a = p < size / 2 ? 16.0f : 0.0625f;
+                for (int i = 0; i < size; ++i)
+                    a[static_cast<size_t>(p) * size + i] *= scale_a;
+            }
+            for (int col = 0; col < size; ++col) {
+                float* column = b.get() + static_cast<size_t>(col) * size;
+                for (int p = 0; p < size; ++p)
+                    column[p] *= p < size / 2 ? 0.0625f : 16.0f;
+            }
+        }
+        constexpr const char* names[]{"openblas", "strassen"};
+        constexpr int methods = static_cast<int>(std::size(names));
         const auto run = [&](int method) {
             if (method == 0)
                 sgemm(102, 111, 111, size, size, size, 1.0f, a.get(), size,
                       b.get(), size, 0.0f, c.get(), size);
             else
-                strassen_winograd<5>(size, size, size, a.get(), size, b.get(), size, c.get(), size);
+                strassen<5>(size, size, size, a.get(), size, b.get(), size, c.get(), size);
         };
         std::vector<std::pair<int, int>> points;
         for (int row : {0, size / 2 - 1, size / 2, size - 1})
             for (int col : {0, size / 2 - 1, size / 2, size - 1})
                 points.emplace_back(row, col);
-        while (points.size() < 64)
+        while (points.size() < 512)
             points.emplace_back(static_cast<int>(rng() % size), static_cast<int>(rng() % size));
         std::vector<double> expected(points.size()), tolerance(points.size());
         for (size_t i = 0; i < points.size(); ++i) {
@@ -58,38 +76,57 @@ int wmain(int argc, wchar_t** argv) {
             }
             tolerance[i] = 2e-5 + 1e-5 * magnitude;
         }
-        std::printf("# 8192^3 FP32 NN; core pinned; OpenBLAS threads=%d; SW depth=5\n", get_threads());
-        for (int method = 0; method < 2; ++method) {
+        double reference_norm_squared = 0.0;
+        for (double value : expected)
+            reference_norm_squared += value * value;
+        std::printf("# 8192^3 FP32 NN; core pinned; OpenBLAS threads=%d; Strassen depth=5; input=%s\n",
+                    get_threads(), imbalanced ? "imbalanced" : "uniform");
+        std::puts("method,samples,max_abs_error,relative_rms,max_error_over_tolerance,over_tolerance");
+        bool passed = true;
+        for (int method = 0; method < methods; ++method) {
             std::fill_n(c.get(), count, std::numeric_limits<float>::quiet_NaN());
             run(method);
-            double max_error = 0.0;
+            double max_error = 0.0, squared_error = 0.0, max_ratio = 0.0;
+            int violations = 0;
             for (size_t i = 0; i < points.size(); ++i) {
                 const auto [row, col] = points[i];
-                const double error = std::abs(c[static_cast<size_t>(col) * size + row] - expected[i]);
-                if (!(error <= tolerance[i]))
-                    throw std::runtime_error("Reference check failed");
+                const float value = c[static_cast<size_t>(col) * size + row];
+                const double error = std::isfinite(value) ? std::abs(value - expected[i])
+                                                          : std::numeric_limits<double>::infinity();
+                if (error > tolerance[i])
+                    ++violations;
                 max_error = std::max(max_error, error);
+                squared_error += error * error;
+                max_ratio = std::max(max_ratio, error / tolerance[i]);
             }
-            std::printf("# %s warm-up PASS max_error=%.6g\n", method == 0 ? "openblas" : "winograd", max_error);
+            std::printf("%s,%zu,%.6g,%.6g,%.6g,%d\n", names[method], points.size(), max_error,
+                        std::sqrt(squared_error / reference_norm_squared), max_ratio, violations);
+            passed &= violations == 0;
             std::fflush(stdout);
         }
-        std::array<double, 3> samples[2];
-        for (int batch = 0; batch < 3; ++batch) {
-            for (int order = 0; order < 2; ++order) {
-                const int method = (batch + order) % 2;
+        if (imbalanced || !passed) {
+            FreeLibrary(library);
+            return passed ? 0 : 1;
+        }
+        constexpr int batches = 3;
+        std::array<double, batches> samples[methods];
+        for (int batch = 0; batch < batches; ++batch) {
+            for (int order = 0; order < methods; ++order) {
+                const int method = (batch + order) % methods;
                 const auto start = Clock::now();
                 run(method);
                 samples[method][batch] = std::chrono::duration<double>(Clock::now() - start).count();
                 std::printf("# batch %d %s %.6f s\n", batch + 1,
-                            method == 0 ? "openblas" : "winograd", samples[method][batch]);
+                            names[method], samples[method][batch]);
                 std::fflush(stdout);
             }
         }
-        for (int method = 0; method < 2; ++method) {
+        std::puts("method,median_s,min_s,max_s");
+        for (int method = 0; method < methods; ++method) {
             auto values = samples[method];
             std::sort(values.begin(), values.end());
-            std::printf("%s,%.6f,%.6f,%.6f\n", method == 0 ? "openblas" : "winograd",
-                        values[1], values[0], values[2]);
+            std::printf("%s,%.6f,%.6f,%.6f\n", names[method],
+                        values[batches / 2], values.front(), values.back());
         }
         FreeLibrary(library);
     } catch (const std::exception& error) {
