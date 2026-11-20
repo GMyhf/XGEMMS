@@ -52,8 +52,9 @@ struct ProductBlock {
 };
 using ProductBlocks = std::array<ProductBlock, ProductCount>;
 
-inline ProductBlocks in_place_products(const std::array<float*, 4>& c, int ldc) {
-    ProductBlocks products{};
+template <typename Block = ProductBlock, typename T>
+inline auto in_place_products(const std::array<T*, 4>& c, int ldc) {
+    std::array<Block, ProductCount> products{};
     products[M3] = {c[Q11], ldc};
     products[M6] = {c[Q12], ldc};
     products[M7] = {c[Q21], ldc};
@@ -61,9 +62,9 @@ inline ProductBlocks in_place_products(const std::array<float*, 4>& c, int ldc) 
     return products;
 }
 
-inline ProductBlocks workspace_products(const std::array<float*, 4>& c, int ldc,
-                                        float* workspace, int rows, int cols) {
-    auto products = in_place_products(c, ldc);
+template <typename Block = ProductBlock, typename T>
+inline auto workspace_products(const std::array<T*, 4>& c, int ldc, T* workspace, int rows, int cols) {
+    auto products = in_place_products<Block>(c, ldc);
     const auto elements = static_cast<std::size_t>(rows) * cols;
     products[M1] = {workspace, rows};
     products[M4] = {workspace + elements, rows};
@@ -84,6 +85,13 @@ using InputQuadrants = std::array<const float*, 4>;
 // cols divisible by 2 and k divisible by 8. The scheduler supplies these sizes.
 void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
                     const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc);
+
+// Single FP64 leaf, linked from dgemm.cpp (C++17, AVX2, FMA). Quadrant order
+// is 11, 12, 21, 22. Each A is rows x k, B is k x cols and C is rows x cols,
+// column-major with element strides. Outputs are disjoint from each other and
+// from the inputs. All four outputs are overwritten, including zeros for k=0.
+void dgemm_multi_io(int rows, int cols, int k, const std::array<const double*, 4>& a, int lda,
+                    const std::array<const double*, 4>& b, int ldb, const std::array<double*, 4>& c, int ldc);
 
 inline void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
     const int mh = m / 2, nh = n / 2, kh = k / 2;
