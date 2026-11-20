@@ -9,10 +9,11 @@
 using Sgemm = void (*)(int, int, int, int, int, int, float, const float*, int,
                        const float*, int, float, float*, int);
 
-enum class ParallelMode { Leaf, Outer, Dag, FusedDag, FlatCompare };
+enum class ParallelMode { Library, Leaf, Outer, Dag, FusedDag, FlatCompare };
 
 static const char* mode_name(ParallelMode mode) {
     switch (mode) {
+    case ParallelMode::Library: return "strassen";
     case ParallelMode::Leaf: return "strassen_leaf";
     case ParallelMode::Outer: return "strassen_outer";
     case ParallelMode::Dag: return "strassen_dag";
@@ -413,7 +414,9 @@ static void run_method(int depth, int size, Sgemm openblas, ParallelMode mode,
                        const float* a, const float* b, float* c) {
     switch (depth) {
     case 0: openblas(102, 111, 111, size, size, size, 1.0f, a, size, b, size, 0.0f, c, size); break;
-#define RUN_DEPTH(D) case D: if (size <= 256) run_strassen<D>(size, a, b, c); \
+#define RUN_DEPTH(D) case D: if (mode == ParallelMode::Library) run_strassen<D>(size, a, b, c); \
+                         else if (size <= 256 || mode == ParallelMode::Leaf) \
+                             strassen_detail::multiply_tile<D>(size, size, size, a, size, b, size, c, size); \
                          else if (mode == ParallelMode::Outer) run_strassen_outer<D>(size, a, b, c); \
                          else if (mode == ParallelMode::Dag) run_strassen_dag<D>(size, a, b, c); \
                          else if (mode == ParallelMode::FusedDag) run_strassen_dag<D, true>(size, a, b, c); \
@@ -527,11 +530,11 @@ static void benchmark_size(int size, Sgemm openblas, int only_depth, ParallelMod
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc < 2 || argc > 6)
-            throw std::runtime_error("Usage: benchmark_sw8 DLL [max_size [start_size [only_depth [leaf|outer|dag|fused-dag|flat-compare]]]]");
+            throw std::runtime_error("Usage: benchmark_sw8 DLL [max_size [start_size [only_depth [library|leaf|outer|dag|fused-dag|flat-compare]]]]");
         int max_size = 16384;
         int start_size = 256;
         int only_depth = -1;
-        ParallelMode mode = ParallelMode::FusedDag;
+        ParallelMode mode = ParallelMode::Library;
         if (argc >= 3) {
             wchar_t* end = nullptr;
             max_size = static_cast<int>(std::wcstol(argv[2], &end, 10));
@@ -552,7 +555,9 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("only_depth must be -1 or a depth from 1 to 8 for one size");
         }
         if (argc == 6) {
-            if (std::wcscmp(argv[5], L"outer") == 0)
+            if (std::wcscmp(argv[5], L"library") == 0)
+                mode = ParallelMode::Library;
+            else if (std::wcscmp(argv[5], L"outer") == 0)
                 mode = ParallelMode::Outer;
             else if (std::wcscmp(argv[5], L"dag") == 0)
                 mode = ParallelMode::Dag;
@@ -563,7 +568,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (std::wcscmp(argv[5], L"flat-compare") == 0)
                 mode = ParallelMode::FlatCompare;
             else
-                throw std::runtime_error("mode must be leaf, outer, dag, fused-dag or flat-compare");
+                throw std::runtime_error("mode must be library, leaf, outer, dag, fused-dag or flat-compare");
         }
         if (mode == ParallelMode::FlatCompare &&
             (start_size < 1024 || max_size > 8192 || (only_depth != -1 && only_depth != flat_depth(start_size))))
@@ -588,7 +593,8 @@ int wmain(int argc, wchar_t** argv) {
         std::printf("# OpenBLAS: %s; core=%s; threads=%d\n", config(), core(), get_threads());
         std::printf("# OpenMP threads=%d; mode=%s; FP32 column-major NN; effective GFLOP/s = 2*N^3 / time\n",
                     omp_get_max_threads(), mode_name(mode));
-        std::puts("# SW matrices of size 256 are always run serially");
+        if (mode != ParallelMode::Library)
+            std::puts("# SW matrices of size 256 are always run serially");
         std::puts("size,method,depth,batches,repeats,median_ms,min_ms,max_ms,effective_gflops,speedup_vs_openblas,max_sample_abs_error,status");
         for (int size = start_size; size <= max_size; size *= 2)
             benchmark_size(size, sgemm, only_depth, mode);

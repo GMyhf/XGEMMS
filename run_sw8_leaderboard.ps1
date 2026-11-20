@@ -2,7 +2,7 @@ param(
     [string] $DllPath = 'C:\Users\38359\miniconda3\Lib\site-packages\scipy.libs\libscipy_openblas-64eda39e79589aedb16f58e5547eb599.dll',
     [int] $StartSize = 256,
     [int] $MaxSize = 16384,
-    [ValidateSet('leaf', 'outer', 'dag', 'fused-dag', 'flat-compare')] [string] $Mode = 'fused-dag',
+    [ValidateSet('library', 'leaf', 'outer', 'dag', 'fused-dag', 'flat-compare')] [string] $Mode = 'library',
     [string] $LogPath = ''
 )
 
@@ -22,6 +22,8 @@ if (-not $LogPath) {
 }
 
 Set-Location -LiteralPath $PSScriptRoot
+& clang++ -std=c++17 -O3 -mavx2 -mfma -fopenmp benchmark_sw8.cpp sgemm.cpp -o $exe
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Running 8-thread SW/OpenBLAS $Mode sweep from $StartSize^3 through $MaxSize^3"
 Write-Host "Results: $LogPath"
 & $exe $DllPath $MaxSize $StartSize -1 $Mode | Tee-Object -FilePath $LogPath
@@ -30,3 +32,4 @@ if ($code -ne 0) {
     "FAIL,process_exit,$code" | Tee-Object -FilePath $LogPath -Append
 }
 Write-Host "Benchmark exited with code $code. Results: $LogPath"
+exit $code

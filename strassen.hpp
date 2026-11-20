@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
-// Compile sgemm.cpp with C++17, AVX2 and FMA and link it with the caller.
+// Compile sgemm.cpp with C++17, AVX2 and FMA. Add -fopenmp to enable CPU teams.
 // Column-major SGEMM computes C = alpha*A*B + beta*C with transa = transb = 'N'.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
            float beta, float* C, int ldc);
@@ -358,9 +358,9 @@ constexpr auto aligned_kernels(std::index_sequence<Index...>) {
 
 template <int Depth>
 void multiply_unaligned(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-                        float* c, int ldc) {
+                        float* c, int ldc, int max_depth = Depth) {
     constexpr auto kernels = aligned_kernels(std::make_index_sequence<Depth>{});
-    const auto plan = choose_shape_plan(m, n, k, Depth);
+    const auto plan = choose_shape_plan(m, n, k, max_depth);
     int depth_limit = plan.depth;
     if (plan.panel || plan.m != m || plan.n != n || plan.k != k) {
         try {
@@ -371,7 +371,7 @@ void multiply_unaligned(int m, int n, int k, const float* a, int lda, const floa
             return;
         } catch (const std::bad_alloc&) {
             // Both paths allocate their scratch before writing C.
-            depth_limit = Depth;
+            depth_limit = max_depth;
         }
     }
     const Block full{0, 0, 0, m, n, k, depth_limit, false};
@@ -403,10 +403,122 @@ void multiply_unaligned(int m, int n, int k, const float* a, int lda, const floa
     });
 }
 
+// Serial calls directly instantiate their requested depth. Worker tiles use
+// the same recursion kernels with a depth selected for their local shape.
+template <int Depth, bool FixedDepth = true>
+void multiply_tile(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
+                   float* c, int ldc, int depth = Depth) {
+    if constexpr (FixedDepth) depth = Depth;
+    const int multiple = 32 << depth;
+    if (m % multiple || n % multiple || k % multiple) {
+        multiply_unaligned<Depth>(m, n, k, a, lda, b, ldb, c, ldc, depth);
+        return;
+    }
+    std::unique_ptr<float[]> workspace;
+    if (depth > 1)
+        workspace.reset(new float[workspace_elements(m, n, k, depth)]);
+    if constexpr (FixedDepth) {
+        recurse<Depth>(m, n, k, a, lda, b, ldb, c, ldc, workspace.get());
+    } else {
+        constexpr auto kernels = aligned_kernels(std::make_index_sequence<Depth>{});
+        kernels[depth - 1](m, n, k, a, lda, b, ldb, c, ldc, workspace.get());
+    }
+}
+
+// Keep OpenMP in the backend so callers can compile this header without OpenMP.
+using TileKernel = void (*)(int, int, int, const float*, int, const float*, int, float*, int, int);
+int workers_for(double work);
+inline constexpr int min_parallel_work = 2 << 20;
+void run_jobs(int jobs, int workers, void (*job)(int, void*), void* context);
+
+template <typename Job>
+inline void for_jobs(int jobs, int workers, Job job) {
+    run_jobs(jobs, workers, [](int i, void* state) { (*static_cast<Job*>(state))(i); }, &job);
+}
+
+// Leave aligned interiors intact when distributing an odd extent among workers.
+inline int tile_boundary(int part, int parts, int extent) {
+    if (part == parts) return extent;
+    const int tile = extent / parts;
+    const int grain = tile >= 1024 ? 256 : tile >= 128 ? 32 : 1;
+    const auto target = static_cast<long long>(extent) * part / parts;
+    return static_cast<int>((target + grain / 2) / grain * grain);
+}
+
+inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
+                              float* c, int ldc, int depth, int workers, TileKernel kernel) {
+    // Splitting K buys compact subproblems on large cubes. At most one extra
+    // output matrix is needed. Skinny K is shared by all independent C tiles.
+    const bool long_k = k >= 1024 && k / 2 >= (std::max)(m, n);
+    const bool large_k = k >= 4096 && workers >= 8;
+    const bool split_k = (long_k || large_k) && workers % 2 == 0 && (std::min)(m, n) >= 256 &&
+                         static_cast<double>(k) * k * workers >= 8.0 * m * n;
+    const int kp = split_k ? 2 : 1;
+    const int tiles = workers / kp;
+    int rp = 1, cp = 1;
+    double best = (std::numeric_limits<double>::max)();
+    for (int r = 1; r <= tiles && r <= m; ++r) {
+        const int cols = (std::min)(n, tiles / r);
+        const double height = static_cast<double>(m) / r, width = static_cast<double>(n) / cols;
+        // Minimize the slowest tile's compute and operand packing costs.
+        const double cost = height * width + 32 * (height + width);
+        if (cost < best) {
+            best = cost;
+            rp = r;
+            cp = cols;
+        }
+    }
+    if (rp * cp * kp < 2) return false;
+    const int shortest = (std::min)({m / rp, n / cp, k / kp});
+    int local_depth = 1;
+    // Add a level only when the resulting leaf products retain at least 192 elements per side.
+    while (local_depth < depth && shortest / (1 << local_depth) >= 384)
+        ++local_depth;
+
+    struct Tile {
+        int row, col, rows, cols;
+        // Partial products are compact inside each column stripe.
+        std::size_t partial_offset(int m) const {
+            return static_cast<std::size_t>(col) * m + static_cast<std::size_t>(row) * cols;
+        }
+    };
+    const auto output_tile = [&](int job) {
+        const int ri = job % rp, ci = (job / rp) % cp;
+        const int row = tile_boundary(ri, rp, m), col = tile_boundary(ci, cp, n);
+        return Tile{row, col, tile_boundary(ri + 1, rp, m) - row, tile_boundary(ci + 1, cp, n) - col};
+    };
+    std::unique_ptr<float[]> partial;
+    if (kp == 2)
+        partial.reset(new float[static_cast<std::size_t>(m) * n]);
+    for_jobs(rp * cp * kp, workers, [&](int job) {
+        const auto tile = output_tile(job);
+        const auto [row, col, rows, cols] = tile;
+        const int pi = job / (rp * cp);
+        const int inner = tile_boundary(pi, kp, k);
+        const int width = tile_boundary(pi + 1, kp, k) - inner;
+        const int ld = pi ? rows : ldc;
+        float* dst = pi ? partial.get() + tile.partial_offset(m) : c + row + static_cast<std::size_t>(col) * ldc;
+        kernel(rows, cols, width, a + row + static_cast<std::size_t>(inner) * lda, lda,
+               b + inner + static_cast<std::size_t>(col) * ldb, ldb, dst, ld, local_depth);
+    });
+    if (partial) {
+        for_jobs(rp * cp * 2, workers, [&](int i) {
+            const auto tile = output_tile(i);
+            const auto [row, col, rows, cols] = tile;
+            const int half = i / (rp * cp);
+            const int first = half ? cols / 2 : 0, last = half ? cols : cols / 2;
+            const float* src = partial.get() + tile.partial_offset(m) + static_cast<std::size_t>(first) * rows;
+            store_product(rows, last - first, src, rows,
+                          c + row + static_cast<std::size_t>(col + first) * ldc, ldc, true);
+        });
+    }
+    return true;
+}
+
 } // namespace strassen_detail
 
 // Column-major C = A*B. A, B and C are disjoint.
-// Aligned shapes use Depth levels. Other shapes select a plan up to that depth.
+// Depth is the maximum recursion depth. Serial aligned shapes use every level.
 template <int Depth = 1>
 void strassen(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
               float* c, int ldc) {
@@ -423,16 +535,18 @@ void strassen(int m, int n, int k, const float* a, int lda, const float* b, int 
         return;
     }
 
-    constexpr int multiple = 32 << Depth;
-    if (m % multiple || n % multiple || k % multiple) {
-        strassen_detail::multiply_unaligned<Depth>(m, n, k, a, lda, b, ldb, c, ldc);
-        return;
+    const double work = static_cast<double>(m) * n * k;
+    const int workers = work < strassen_detail::min_parallel_work ? 1 : strassen_detail::workers_for(work);
+    if (workers > 1) {
+        try {
+            if (strassen_detail::multiply_parallel(m, n, k, a, lda, b, ldb, c, ldc, Depth, workers,
+                                                   strassen_detail::multiply_tile<Depth, false>))
+                return;
+        } catch (const std::bad_alloc&) {
+            // All workers have joined. Serial C=A*B overwrites any completed tiles.
+        }
     }
-
-    std::unique_ptr<float[]> workspace;
-    if constexpr (Depth > 1)
-        workspace.reset(new float[strassen_detail::workspace_elements(m, n, k, Depth)]);
-    strassen_detail::recurse<Depth>(m, n, k, a, lda, b, ldb, c, ldc, workspace.get());
+    strassen_detail::multiply_tile<Depth>(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 // Row-major C = A*B with disjoint matrices. Row strides are in float elements.

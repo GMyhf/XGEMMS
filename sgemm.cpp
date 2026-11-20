@@ -6,6 +6,7 @@
 #include <utility>
 
 #ifdef _OPENMP
+#include <exception>
 #include <omp.h>
 #endif
 
@@ -447,5 +448,59 @@ void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A,
         return;
     }
 
+#ifdef _OPENMP
+    const double work = static_cast<double>(m) * n * k;
+    if (alpha != 0 && work >= strassen_detail::min_parallel_work) {
+        const int workers = strassen_detail::workers_for(work);
+        const bool by_column = n >= workers || n >= m;
+        const int extent = by_column ? n : m;
+        const int jobs = std::min(workers, extent);
+        if (jobs > 1) {
+            strassen_detail::for_jobs(jobs, jobs, [&](int i) {
+                const int start = strassen_detail::tile_boundary(i, jobs, extent);
+                const int count = strassen_detail::tile_boundary(i + 1, jobs, extent) - start;
+                const int row = by_column ? 0 : start, col = by_column ? start : 0;
+                sgemm_any_nn(by_column ? m : count, by_column ? count : n, k, alpha, A + row, lda,
+                             B + static_cast<size_t>(col) * ldb, ldb, beta, C + row + static_cast<size_t>(col) * ldc, ldc);
+            });
+            return;
+        }
+    }
+#endif
     sgemm_any_nn(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
+
+namespace strassen_detail {
+
+int workers_for(double work) {
+#ifdef _OPENMP
+    if (omp_get_level() == 0) {
+        const int limit = std::min(omp_get_max_threads(), omp_get_thread_limit());
+        return static_cast<int>(std::min(static_cast<double>(limit), work / (min_parallel_work / 2)));
+    }
+#else
+    (void)work;
+#endif
+    return 1;
+}
+
+void run_jobs(int jobs, int workers, void (*job)(int, void*), void* context) {
+#ifdef _OPENMP
+    std::exception_ptr failure;
+#pragma omp parallel for schedule(static) num_threads(workers)
+    for (int i = 0; i < jobs; ++i) {
+        try {
+            job(i, context);
+        } catch (...) {
+#pragma omp critical(strassen_worker_failure)
+            { if (!failure) failure = std::current_exception(); }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+#else
+    (void)workers;
+    for (int i = 0; i < jobs; ++i) job(i, context);
+#endif
+}
+
+} // namespace strassen_detail

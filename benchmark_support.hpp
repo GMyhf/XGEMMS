@@ -23,7 +23,7 @@ struct Shape {
     int m, n, k;
 };
 
-inline void pin_to_fastest_core() {
+inline DWORD_PTR fastest_core_mask(int count) {
     ULONG bytes = 0;
     GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
     std::vector<unsigned char> buffer(bytes);
@@ -36,26 +36,37 @@ inline void pin_to_fastest_core() {
         throw std::runtime_error("Cannot query single-group CPU topology");
     }
 
-    int cpu = -1;
-    int efficiency = -1;
+    struct Core { unsigned logical, physical, efficiency; };
+    std::vector<Core> cores;
     for (ULONG offset = 0; offset < bytes;) {
         const auto& entry = *reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(
             buffer.data() + offset);
         if (entry.Type == CpuSetInformation) {
             const auto& set = entry.CpuSet;
             if ((process_mask & (DWORD_PTR{1} << set.LogicalProcessorIndex)) &&
-                (!set.Allocated || set.AllocatedToTargetProcess) &&
-                set.EfficiencyClass > efficiency) {
-                cpu = set.LogicalProcessorIndex;
-                efficiency = set.EfficiencyClass;
-            }
+                (!set.Allocated || set.AllocatedToTargetProcess))
+                cores.push_back({set.LogicalProcessorIndex, set.CoreIndex, set.EfficiencyClass});
         }
         offset += entry.Size;
     }
-    if (cpu < 0 || !SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR{1} << cpu)) {
-        throw std::runtime_error("Cannot pin benchmark thread");
+    std::stable_sort(cores.begin(), cores.end(), [](Core a, Core b) { return a.efficiency > b.efficiency; });
+    DWORD_PTR selected = 0;
+    int remaining = count;
+    std::array<bool, 256> used{};
+    for (const auto core : cores) {
+        if (used[core.physical]) continue;
+        used[core.physical] = true;
+        selected |= DWORD_PTR{1} << core.logical;
+        if (count == 1)
+            std::printf("# logical_cpu=%u efficiency_class=%u\n", core.logical, core.efficiency);
+        if (--remaining == 0) return selected;
     }
-    std::printf("# logical_cpu=%d efficiency_class=%d\n", cpu, efficiency);
+    throw std::runtime_error("Insufficient physical cores in process affinity");
+}
+
+inline void pin_to_fastest_core() {
+    if (!SetThreadAffinityMask(GetCurrentThread(), fastest_core_mask(1)))
+        throw std::runtime_error("Cannot pin benchmark thread");
 }
 
 template <typename T>
