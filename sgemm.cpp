@@ -2,7 +2,6 @@
 #include <immintrin.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <utility>
 
@@ -11,12 +10,6 @@
 #endif
 
 #include "strassen.hpp"
-
-
-#define HPLAI_INDEX2D(PTR, R, C, LDIM) (((PTR) + (R)) + sizeof(char) * (C) / sizeof(char) * (LDIM))
-#define A(i, j) *HPLAI_INDEX2D(A, (i), (j), lda)
-#define B(i, j) *HPLAI_INDEX2D(B, (i), (j), ldb)
-#define C(i, j) *HPLAI_INDEX2D(C, (i), (j), ldc)
 
 enum class GemmMode { Plain, Accumulate };
 
@@ -68,7 +61,7 @@ template <GemmMode Mode, int OutputCount>
 static inline void update_32xn(int columns, int kb, __m256 alpha, const float* a, size_t a_stride,
                                const float* b, int ldb, float beta, float* const (&outputs)[OutputCount],
                                int ldc, size_t offset) {
-    // Matrix widths are multiples of 32, so the last block has 2, 4 or 6 columns.
+    // Tile widths are even, so each block has 2, 4 or 6 columns.
     for (int row = 0; row < 32; row += 16) {
         const float* a_rows = a ? a + row : nullptr;
         const size_t c_offset = offset + row;
@@ -124,9 +117,158 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
     }
 }
 
+template <bool Masked>
+static void sgemm_fringe_rows(int k, float alpha, const float* a, int lda, const float* b,
+                              float beta, float* c, __m256i mask) {
+    const auto load = [&](const float* ptr) {
+        if constexpr (Masked)
+            return _mm256_maskload_ps(ptr, mask);
+        else
+            return _mm256_loadu_ps(ptr);
+    };
+    __m256 sum = _mm256_setzero_ps();
+    if (beta != 0.0f) {
+        sum = load(c);
+        if (beta != 1.0f)
+            sum = _mm256_mul_ps(sum, _mm256_set1_ps(beta));
+    }
+    for (int p = 0; p < k; ++p)
+        sum = _mm256_fmadd_ps(load(a + static_cast<size_t>(p) * lda), _mm256_set1_ps(alpha * b[p]), sum);
+
+    if constexpr (Masked)
+        _mm256_maskstore_ps(c, mask, sum);
+    else
+        _mm256_storeu_ps(c, sum);
+}
+
+static void sgemm_fringe(int m, int n, int k, float alpha, const float* a, int lda, const float* b, int ldb,
+                         float beta, float* c, int ldc) {
+    const int rows = m / 8 * 8;
+    const auto lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const auto mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(m - rows), lanes);
+    for (int col = 0; col < n; ++col) {
+        const float* rhs = k != 0 ? b + static_cast<size_t>(col) * ldb : nullptr;
+        float* dst = c + static_cast<size_t>(col) * ldc;
+        for (int row = 0; row < rows; row += 8)
+            sgemm_fringe_rows<false>(k, alpha, k != 0 ? a + row : nullptr, lda, rhs, beta, dst + row, mask);
+        if (rows != m)
+            sgemm_fringe_rows<true>(k, alpha, k != 0 ? a + rows : nullptr, lda, rhs, beta, dst + rows, mask);
+    }
+}
+
+static bool sgemm_single_row(int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+    // Gather the boundary row once, then traverse the contiguous K dimension of B.
+    std::unique_ptr<float[]> packed;
+    if (lda != 1) {
+        packed.reset(new (std::nothrow) float[k]);
+        if (!packed)
+            return false;
+        for (int p = 0; p < k; ++p)
+            packed[p] = a[static_cast<size_t>(p) * lda];
+        a = packed.get();
+    }
+
+    for (int col = 0; col < n; ++col) {
+        const float* rhs = b + static_cast<size_t>(col) * ldb;
+        __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+        int p = 0;
+        for (; p <= k - 32; p += 32) {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + p), _mm256_loadu_ps(rhs + p), s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + p + 8), _mm256_loadu_ps(rhs + p + 8), s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + p + 16), _mm256_loadu_ps(rhs + p + 16), s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + p + 24), _mm256_loadu_ps(rhs + p + 24), s3);
+        }
+        auto sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+        for (; p <= k - 8; p += 8)
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(a + p), _mm256_loadu_ps(rhs + p), sum);
+        auto reduced = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        reduced = _mm_hadd_ps(reduced, reduced);
+        reduced = _mm_hadd_ps(reduced, reduced);
+        float value = _mm_cvtss_f32(reduced);
+        for (; p < k; ++p)
+            value = fmaf(a[p], rhs[p], value);
+        c[static_cast<size_t>(col) * ldc] = value;
+    }
+    return true;
+}
+
+static void sgemm_single_col(int m, int k, const float* a, int lda, const float* b,
+                             float* __restrict c, bool accumulate) {
+    if (!accumulate)
+        std::fill_n(c, m, 0.0f);
+    int p = 0;
+    for (; p <= k - 4; p += 4) {
+        const float* a0 = a + static_cast<size_t>(p) * lda;
+        const float* a1 = a0 + lda;
+        const float* a2 = a1 + lda;
+        const float* a3 = a2 + lda;
+        const float b0 = b[p], b1 = b[p + 1], b2 = b[p + 2], b3 = b[p + 3];
+        for (int i = 0; i < m; ++i) {
+            float sum = fmaf(a0[i], b0, c[i]);
+            sum = fmaf(a1[i], b1, sum);
+            sum = fmaf(a2[i], b2, sum);
+            c[i] = fmaf(a3[i], b3, sum);
+        }
+    }
+    for (; p < k; ++p) {
+        const float* col = a + static_cast<size_t>(p) * lda;
+        for (int i = 0; i < m; ++i)
+            c[i] = fmaf(col[i], b[p], c[i]);
+    }
+}
+
+static void sgemm_any_nn(int m, int n, int k, float alpha, const float* a, int lda, const float* b, int ldb,
+                         float beta, float* c, int ldc) {
+    const int depth = alpha == 0.0f ? 0 : k;
+    if (m == 0 || n == 0 || (depth == 0 && beta == 1.0f))
+        return;
+    if (depth == 1 && m >= 32 && n >= 32 && alpha == 1.0f && beta == 1.0f) {
+        for (int j = 0; j < n; ++j) {
+            const float value = b[static_cast<size_t>(j) * ldb];
+            float* dst = c + static_cast<size_t>(j) * ldc;
+            for (int i = 0; i < m; ++i)
+                dst[i] = fmaf(a[i], value, dst[i]);
+        }
+        return;
+    }
+    if (m == 1 && n >= 32 && depth >= 256 && alpha == 1.0f && beta == 0.0f &&
+        sgemm_single_row(n, k, a, lda, b, ldb, c, ldc))
+        return;
+
+    // The existing kernel handles a whole 32-row tile and any even column count.
+    const int rows = m / 32 * 32, cols = n / 2 * 2;
+    if (rows != 0 && cols != 0)
+        sgemm_nn<32>(rows, cols, depth, alpha, a, lda, b, ldb, beta, c, ldc);
+    if (rows != m && cols != 0)
+        sgemm_fringe(m - rows, cols, depth, alpha, depth ? a + rows : nullptr, lda, b, ldb, beta, c + rows, ldc);
+    if (cols != n) {
+        const float* rhs = depth ? b + static_cast<size_t>(cols) * ldb : nullptr;
+        float* dst = c + static_cast<size_t>(cols) * ldc;
+        if (m >= 256 && depth >= 64 && alpha == 1.0f && (beta == 0.0f || beta == 1.0f))
+            sgemm_single_col(m, depth, a, lda, rhs, dst, beta == 1.0f);
+        else
+            sgemm_fringe(m, 1, depth, alpha, a, lda, rhs, ldb, beta, dst, ldc);
+    }
+}
+
 namespace strassen_detail {
 
-using InputQuadrants = std::array<const float*, 4>;
+void gemm(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
+          float* c, int ldc, bool accumulate) {
+    sgemm_any_nn(m, n, k, 1.0f, a, lda, b, ldb, accumulate ? 1.0f : 0.0f, c, ldc);
+}
+
+void store_product(int rows, int cols, const float* product, int ld, float* __restrict c, int ldc, bool add) {
+    for (int col = 0; col < cols; ++col) {
+        const float* src = product + static_cast<size_t>(col) * ld;
+        float* dst = c + static_cast<size_t>(col) * ldc;
+        if (add)
+            for (int row = 0; row < rows; ++row)
+                dst[row] += src[row];
+        else
+            std::copy_n(src, rows, dst);
+    }
+}
 
 template <Combine Operation>
 static inline __m256 pack_operand(const float* first, const float* second, size_t offset) {
@@ -260,12 +402,8 @@ static void leaf_tile(int rows, int cols, int k, const InputQuadrants& a, int ld
 }
 
 template <int KC, int TileColumns, int TileRows>
-static void leaf_products(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-                          float* c, int ldc) {
-    const int mh = m / 2, nh = n / 2, kh = k / 2;
-    const auto qa = quadrants(a, mh, kh, lda);
-    const auto qb = quadrants(b, kh, nh, ldb);
-    const auto qc = quadrants(c, mh, nh, ldc);
+static void fused_tiles(int mh, int nh, int kh, const InputQuadrants& qa, int lda,
+                        const InputQuadrants& qb, int ldb, const std::array<float*, 4>& qc, int ldc) {
 #ifdef _OPENMP
     // Each worker owns its tile workspace. Leaves inside outer tasks run serially.
     if (mh >= 512 && nh >= 512 && kh >= 512 && !omp_in_parallel() && omp_get_max_threads() > 1) {
@@ -273,7 +411,7 @@ static void leaf_products(int m, int n, int k, const float* a, int lda, const fl
         for (int col = 0; col < nh; col += TileColumns) {
             for (int row = 0; row < mh; row += TileRows) {
                 leaf_tile<KC, TileColumns, TileRows>(std::min(TileRows, mh - row), std::min(TileColumns, nh - col),
-                                                    kh, qa, lda, row, qb, ldb, col, qc, ldc);
+                                                     kh, qa, lda, row, qb, ldb, col, qc, ldc);
             }
         }
         return;
@@ -282,22 +420,26 @@ static void leaf_products(int m, int n, int k, const float* a, int lda, const fl
     for (int col = 0; col < nh; col += TileColumns) {
         for (int row = 0; row < mh; row += TileRows) {
             leaf_tile<KC, TileColumns, TileRows>(std::min(TileRows, mh - row), std::min(TileColumns, nh - col),
-                                                kh, qa, lda, row, qb, ldb, col, qc, ldc);
+                                                 kh, qa, lda, row, qb, ldb, col, qc, ldc);
         }
     }
 }
 
-void leaf(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
-    if (k <= 256) {
-        leaf_products<32, 48, 128>(m, n, k, a, lda, b, ldb, c, ldc);
+void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
+                    const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc) {
+    if (rows == 128 && cols == 128 && k == 128) {
+        // Pack A once across all columns of the 128-square product.
+        fused_tiles<32, 128, 128>(128, 128, 128, a, lda, b, ldb, c, ldc);
+    } else if (k <= 128) {
+        fused_tiles<32, 48, 128>(rows, cols, k, a, lda, b, ldb, c, ldc);
     } else {
-        leaf_products<64, 144, 128>(m, n, k, a, lda, b, ldb, c, ldc);
+        fused_tiles<64, 144, 128>(rows, cols, k, a, lda, b, ldb, c, ldc);
     }
 }
 
 } // namespace strassen_detail
 
-// The caller supplies M, N and K as multiples of 32.
+// Column-major SGEMM for nonnegative M, N and K.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
            float beta, float* C, int ldc) {
     if (transa != 'N' || transb != 'N') {
@@ -305,160 +447,5 @@ void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A,
         return;
     }
 
-    if (m == 0 || n == 0) {
-        return;
-    }
-
-    if ((alpha == 0.0f || k == 0) && beta == 1.0f) {
-        return;
-    }
-    sgemm_nn<32>(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
-}
-void strsm(char side, char uplo, char transa, char diag, int m, int n, float alpha, float* A, int lda, float* B,
-           int ldb) {
-
-    int i, j, k;
-
-    // Only support side=='L', transa=='N', alpha==1.0.
-    if (side != 'L' || transa != 'N' || alpha != 1.0) {
-        printf("Not supported in STRSM.\n");
-        return;
-    }
-
-    if (m == 0 || n == 0) {
-        return;
-    }
-
-    int nounit = diag == 'N';
-
-    if (uplo == 'U') {
-        for (j = 0; j < n; j++) {
-            for (k = m - 1; k >= 0; k--) {
-                if (nounit) {
-                    B(k, j) = B(k, j) / A(k, k);
-                }
-                for (i = 0; i < k; i++) {
-                    B(i, j) = B(i, j) - B(k, j) * A(i, k);
-                }
-            }
-        }
-    } else {
-        for (j = 0; j < n; j++) {
-            for (k = 0; k < m; k++) {
-                if (nounit) {
-                    B(k, j) = B(k, j) / A(k, k);
-                }
-                for (i = k + 1; i < m; i++) {
-                    B(i, j) = B(i, j) - B(k, j) * A(i, k);
-                }
-            }
-        }
-    }
-    return;
-}
-void dtrsm(char side, char uplo, char transa, char diag, int m, int n, double alpha, double* A, int lda, double* B,
-           int ldb) {
-    int i, j, k;
-
-    // Only support side=='L', transa=='N', alpha==1.0.
-    if (side != 'L' || transa != 'N' || alpha != 1.0) {
-        printf("Not supported in DTRSM.\n");
-        return;
-    }
-
-    if (m == 0 || n == 0) {
-        return;
-    }
-
-    int nounit = diag == 'N';
-
-    if (uplo == 'U') {
-        for (j = 0; j < n; j++) {
-            for (k = m - 1; k >= 0; k--) {
-                if (nounit) {
-                    B(k, j) = B(k, j) / A(k, k);
-                }
-                for (i = 0; i < k; i++) {
-                    B(i, j) = B(i, j) - B(k, j) * A(i, k);
-                }
-            }
-        }
-    } else {
-        for (j = 0; j < n; j++) {
-            for (k = 0; k < m; k++) {
-                if (nounit) {
-                    B(k, j) = B(k, j) / A(k, k);
-                }
-                for (i = k + 1; i < m; i++) {
-                    B(i, j) = B(i, j) - B(k, j) * A(i, k);
-                }
-            }
-        }
-    }
-    return;
-}
-
-double dlange(char norm, int m, int n, double* A, int lda) {
-    int i, j;
-
-    // Frobenius norm
-    if (norm == 'F') {
-        double sum = 0.0;
-        for (j = 0; j < n; ++j) {
-            for (i = 0; i < m; ++i) {
-                sum += A(i, j) * A(i, j);
-            }
-        }
-        return sqrt(sum);
-        // Infinity norm
-    } else if (norm == 'I') {
-        double* work = (double*)malloc(m * sizeof(double));
-        memset(work, 0, m * sizeof(double));
-        double max = 0.0;
-        for (j = 0; j < n; ++j) {
-            for (i = 0; i < m; ++i) {
-                work[i] += fabs(A(i, j));
-            }
-        }
-        for (i = 0; i < m; ++i) {
-            if (max < work[i]) {
-                max = work[i];
-            }
-        }
-        free(work);
-        return max;
-    }
-    return 0;
-}
-
-void dgemv(char trans, int m, int n, double alpha, double* A, int lda, double* X, int incx, double beta, double* Y,
-           int incy) {
-    int i, j;
-    if (trans != 'N' || incx != 1 || incy != 1) {
-        return;
-    }
-
-    if (beta != 1.0) {
-        if (beta == 0.0) {
-            for (i = 0; i < m; ++i) {
-                Y[i] = 0;
-            }
-        } else {
-            for (i = 0; i < m; ++i) {
-                Y[i] = beta * Y[i];
-            }
-        }
-    }
-
-    if (alpha == 0.0) {
-        return;
-    }
-
-    for (j = 0; j < n; ++j) {
-        double temp = alpha * X[j];
-        for (i = 0; i < m; ++i) {
-            Y[i] += temp * A(i, j);
-        }
-    }
-    return;
+    sgemm_any_nn(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }

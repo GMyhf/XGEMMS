@@ -8,9 +8,6 @@
 constexpr int strassen_depth = WINOGRAD_DEPTH;
 constexpr int dimension_multiple = 32 << strassen_depth;
 
-void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
-           float beta, float* C, int ldc);
-
 void benchmark(Shape shape) {
     const int m = shape.m, n = shape.n, k = shape.k;
     const size_t output_count = static_cast<size_t>(m) * n;
@@ -32,15 +29,50 @@ void benchmark(Shape shape) {
         b[i] = random(rng);
 
     std::vector<size_t> samples;
+    const auto plan = strassen_detail::choose_shape_plan(m, n, k, strassen_depth);
+    if (plan.panel) {
+        std::printf("# %dx%dx%d panel size %d at depth %d\n", m, n, k, plan.panel, plan.depth);
+        for (int col = 0; col < n;) {
+            const int cols = std::min(plan.panel, n - col);
+            for (int row = 0; row < m;) {
+                const int rows = std::min(plan.panel, m - row);
+                for (int j : {col, col + cols - 1})
+                    for (int i : {row, row + rows - 1})
+                        samples.push_back(i + static_cast<size_t>(j) * m);
+                row += rows;
+            }
+            col += cols;
+        }
+    } else if (plan.m != m || plan.n != n || plan.k != k) {
+        std::printf("# %dx%dx%d padded to %dx%dx%d at depth %d\n", m, n, k, plan.m, plan.n, plan.k, plan.depth);
+    } else {
+        std::array<int, strassen_depth + 1> block_counts{};
+        strassen_detail::visit_blocks({0, 0, 0, m, n, k, plan.depth, false},
+            [&](const strassen_detail::Block& block) {
+                ++block_counts[block.depth];
+                if (output_count > 8192) {
+                    for (int col : {block.col, block.col + block.n - 1})
+                        for (int row : {block.row, block.row + block.m - 1})
+                            samples.push_back(row + static_cast<size_t>(col) * m);
+                }
+            });
+        std::printf("# %dx%dx%d blocks by depth", m, n, k);
+        for (int depth = plan.depth; depth >= 0; --depth)
+            if (block_counts[depth] != 0)
+                std::printf(",%d:%d", depth, block_counts[depth]);
+        std::puts("");
+    }
     if (output_count <= 8192) {
         for (size_t i = 0; i < output_count; ++i)
             samples.push_back(i);
     } else {
-        for (int col : {0, n / 2 - 1, n / 2, n - 1})
-            for (int row : {0, m / 2 - 1, m / 2, m - 1})
+        for (int col : {0, (n - 1) / 2, n / 2, n - 1})
+            for (int row : {0, (m - 1) / 2, m / 2, m - 1})
                 samples.push_back(static_cast<size_t>(col) * m + row);
-        while (samples.size() < 128)
+        for (int i = 0; i < 128; ++i)
             samples.push_back(rng() % output_count);
+        std::sort(samples.begin(), samples.end());
+        samples.erase(std::unique(samples.begin(), samples.end()), samples.end());
     }
     std::vector<double> expected(samples.size()), tolerance(samples.size());
     for (size_t i = 0; i < samples.size(); ++i) {
@@ -108,8 +140,8 @@ void benchmark(Shape shape) {
 int parse_dimension(const wchar_t* text) {
     wchar_t* end;
     const long long value = std::wcstoll(text, &end, 10);
-    if (end == text || *end || value <= 0 || value % dimension_multiple || value > std::numeric_limits<int>::max())
-        throw std::runtime_error("M, N and K must be positive multiples of 32 * 2^Depth");
+    if (end == text || *end || value <= 0 || value > std::numeric_limits<int>::max())
+        throw std::runtime_error("M, N and K must be positive int dimensions");
     return static_cast<int>(value);
 }
 
@@ -121,15 +153,17 @@ int wmain(int argc, wchar_t** argv) {
     try {
         std::vector<Shape> shapes{{64,64,64}, {128,128,128}, {256,256,256}, {512,512,512},
                                   {1024,1024,1024}, {2048,2048,2048}, {2048,1024,1024}, {4096,4096,4096}};
-        if (argc == 4)
+        if (argc == 4) {
             shapes = {{parse_dimension(argv[1]), parse_dimension(argv[2]), parse_dimension(argv[3])}};
-        shapes.erase(std::remove_if(shapes.begin(), shapes.end(), [](Shape s) {
-            return s.m % dimension_multiple || s.n % dimension_multiple || s.k % dimension_multiple;
-        }), shapes.end());
+        } else {
+            shapes.erase(std::remove_if(shapes.begin(), shapes.end(), [](Shape s) {
+                return s.m % dimension_multiple || s.n % dimension_multiple || s.k % dimension_multiple;
+            }), shapes.end());
+        }
         if (shapes.empty())
             throw std::runtime_error("Supply M, N and K for this Strassen depth");
         pin_to_fastest_core();
-        std::printf("# FP32 column-major C=A*B, single thread; Strassen depth=%d\n", strassen_depth);
+        std::printf("# FP32 column-major C=A*B, single thread; maximum Strassen depth=%d\n", strassen_depth);
         std::puts("# Workspace allocation, packing and balanced recombination are timed.");
         std::puts("# GFLOPS use the equivalent full SGEMM operation count 2*M*N*K");
         std::puts("m,n,k,method,batches,repeats,median_ms,min_ms,max_ms,effective_gflops,speedup_vs_sgemm,reference_points,max_sample_abs_error");
