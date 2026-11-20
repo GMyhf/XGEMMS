@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 
 #include <omp.h>
 #include <condition_variable>
@@ -25,7 +25,7 @@ static const char* mode_name(ParallelMode mode) {
 
 template <int Depth>
 static void run_strassen(int size, const float* a, const float* b, float* c) {
-    strassen<Depth>(size, size, size, a, size, b, size, c, size);
+    sgemms<Depth>(size, size, size, a, size, b, size, c, size);
 }
 
 template <int Depth>
@@ -38,7 +38,7 @@ static void run_strassen_outer(int size, const float* a, const float* b, float* 
     for (int row_tile = 0; row_tile < row_parts; ++row_tile) {
         for (int column_tile = 0; column_tile < column_parts; ++column_tile) {
             const int row = row_tile * rows, column = column_tile * columns;
-            strassen<Depth>(rows, columns, size, a + row, size,
+            sgemms<Depth>(rows, columns, size, a + row, size,
                                       b + static_cast<size_t>(column) * size, size,
                                       c + static_cast<size_t>(column) * size + row, size);
         }
@@ -106,10 +106,10 @@ static void run_strassen_dag_node(int size, const float* a, int lda,
                                   const float* b, int ldb, float* c, int ldc, int task_levels,
                                   bool root) {
     if constexpr (Depth == 1) {
-        strassen<1>(size, size, size, a, lda, b, ldb, c, ldc);
+        sgemms<1>(size, size, size, a, lda, b, ldb, c, ldc);
     } else {
         if (task_levels == 0) {
-            strassen<Depth>(size, size, size, a, lda, b, ldb, c, ldc);
+            sgemms<Depth>(size, size, size, a, lda, b, ldb, c, ldc);
             return;
         }
         const int half = size / 2;
@@ -293,7 +293,7 @@ static void run_flat(const float* a, const float* b, float* c) {
                     } else {
                         auto inputs = prepare_product(node.slot, Tile, qa, operands.lda, qb, operands.ldb);
                         products.allocate(node.slot, Tile);
-                        strassen<LeafDepth>(Tile, Tile, Tile, inputs.a, inputs.lda, inputs.b,
+                        sgemms<LeafDepth>(Tile, Tile, Tile, inputs.a, inputs.lda, inputs.b,
                                             inputs.ldb, block.data, block.ld);
                     }
                 }

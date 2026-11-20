@@ -48,7 +48,7 @@ def main():
         subprocess.run(
             ["clang++", "-O3", "-std=c++17", "-mavx2", "-mfma", "-fopenmp",
              "-I", str(lu_dir), "-I", str(build), str(root / "benchmark_lu.cpp"),
-             str(root / "sgemm.cpp"), "-o", str(exe)],
+             str(root / "xgemms.cpp"), "-o", str(exe)],
             check=True,
         )
         subprocess.run([str(exe), str(dll), str(args.trials), *map(str, args.sizes)], check=True)

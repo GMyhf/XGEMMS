@@ -1,0 +1,103 @@
+# Core Ultra 9 275HX; old and new single-thread public entry, identical inputs and pinning. Dimensions below are quadrants.
+# public_sgemm.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,59,0.082822,0.082139,0.088461,1.35e-07
+256,128,16,512,32,512,openblas,9,59,0.071476,0.068708,0.077468,1.35e-07
+256,128,16,512,32,512,leaf,9,59,0.062766,0.060712,0.064986,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,10,0.691150,0.676200,0.782810,1.15e-07
+512,512,16,1024,32,1024,openblas,9,10,0.562230,0.542270,0.575500,1.15e-07
+512,512,16,1024,32,1024,leaf,9,10,0.533160,0.515600,0.554070,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,5,0.992060,0.932700,1.062520,2.3e-07
+512,512,32,1024,64,1024,openblas,9,5,1.055400,1.001580,1.088120,9.28e-08
+512,512,32,1024,64,1024,leaf,9,5,0.991300,0.954900,1.024580,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,57,0.109354,0.105374,0.129546,1.17e-07
+129,95,65,258,130,258,openblas,9,57,0.100974,0.099451,0.107770,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,57,0.106386,0.103772,0.109900,1.17e-07
+# public-sgemm-scheduled.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,98,0.063804,0.061685,0.065800,1.4e-07
+256,128,16,512,32,512,openblas,9,98,0.070493,0.070094,0.072157,1.35e-07
+256,128,16,512,32,512,leaf,9,98,0.063470,0.060548,0.064213,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,12,0.529167,0.512900,0.563167,1.58e-07
+512,512,16,1024,32,1024,openblas,9,12,0.565658,0.548075,0.606700,1.15e-07
+512,512,16,1024,32,1024,leaf,9,12,0.530283,0.509450,0.603333,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,6,0.979933,0.955583,1.005133,2.3e-07
+512,512,32,1024,64,1024,openblas,9,6,1.058300,1.028900,1.083867,9.28e-08
+512,512,32,1024,64,1024,leaf,9,6,0.984683,0.946300,1.038983,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,56,0.107736,0.105425,0.113523,1.17e-07
+129,95,65,258,130,258,openblas,9,56,0.103818,0.099789,0.109395,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,56,0.107795,0.104163,0.110873,1.17e-07
+# public-sgemm-scheduled.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,98,0.064562,0.062624,0.066037,1.4e-07
+256,128,16,512,32,512,openblas,9,98,0.070721,0.069334,0.071384,1.35e-07
+256,128,16,512,32,512,leaf,9,98,0.063955,0.062856,0.073062,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,11,0.542155,0.516364,0.626927,1.58e-07
+512,512,16,1024,32,1024,openblas,9,11,0.608627,0.574736,0.673391,1.15e-07
+512,512,16,1024,32,1024,leaf,9,11,0.542691,0.520009,0.621945,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,6,1.001667,0.972767,1.142617,2.3e-07
+512,512,32,1024,64,1024,openblas,9,6,1.061867,1.015667,1.123467,9.28e-08
+512,512,32,1024,64,1024,leaf,9,6,1.008150,0.984367,1.090817,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,53,0.110126,0.105958,0.113732,1.17e-07
+129,95,65,258,130,258,openblas,9,53,0.106938,0.100613,0.116160,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,53,0.110764,0.107783,0.114096,1.17e-07
+# public_sgemm.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,60,0.089303,0.084770,0.098607,1.35e-07
+256,128,16,512,32,512,openblas,9,60,0.070703,0.067893,0.099552,1.35e-07
+256,128,16,512,32,512,leaf,9,60,0.063762,0.062268,0.075307,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,11,0.712382,0.691636,0.787391,1.15e-07
+512,512,16,1024,32,1024,openblas,9,11,0.583155,0.566136,0.649800,1.15e-07
+512,512,16,1024,32,1024,leaf,9,11,0.547255,0.524445,0.621436,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,5,0.989940,0.960460,1.587960,2.3e-07
+512,512,32,1024,64,1024,openblas,9,5,1.042680,1.026200,1.164040,9.28e-08
+512,512,32,1024,64,1024,leaf,9,5,0.967520,0.955640,1.004440,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,55,0.106469,0.104747,0.110489,1.17e-07
+129,95,65,258,130,258,openblas,9,55,0.102442,0.100482,0.162011,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,55,0.107975,0.105536,0.195064,1.17e-07
+# public_sgemm.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,58,0.085924,0.081743,0.090491,1.35e-07
+256,128,16,512,32,512,openblas,9,58,0.069434,0.067917,0.070776,1.35e-07
+256,128,16,512,32,512,leaf,9,58,0.062686,0.061260,0.065569,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,9,0.674789,0.661867,0.708678,1.15e-07
+512,512,16,1024,32,1024,openblas,9,9,0.563067,0.550733,0.588900,1.15e-07
+512,512,16,1024,32,1024,leaf,9,9,0.504244,0.501300,0.523467,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,6,0.950617,0.939433,1.328700,2.3e-07
+512,512,32,1024,64,1024,openblas,9,6,1.028317,1.006117,1.165433,9.28e-08
+512,512,32,1024,64,1024,leaf,9,6,0.952333,0.938367,1.074567,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,57,0.107054,0.105163,0.115753,1.17e-07
+129,95,65,258,130,258,openblas,9,57,0.101632,0.101146,0.108368,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,57,0.106042,0.105004,0.108904,1.17e-07
+# public-sgemm-scheduled.exe 
+# logical_cpu=0 efficiency_class=1
+# threads=1 OpenBLAS 0.3.30 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=24
+# OpenBLAS multiplies the full 2m x 2n x 2k parent in one call; leaf includes packing and four-output merge.
+quadrant_m,quadrant_n,quadrant_k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error
+256,128,16,512,32,512,public_strassen1,9,99,0.063057,0.062193,0.084213,1.4e-07
+256,128,16,512,32,512,openblas,9,99,0.069709,0.068517,0.073093,1.35e-07
+256,128,16,512,32,512,leaf,9,99,0.063408,0.062648,0.067047,1.4e-07
+512,512,16,1024,32,1024,public_strassen1,9,12,0.522225,0.514700,0.537233,1.58e-07
+512,512,16,1024,32,1024,openblas,9,12,0.547992,0.543025,0.608025,1.15e-07
+512,512,16,1024,32,1024,leaf,9,12,0.518583,0.511350,0.529483,1.58e-07
+512,512,32,1024,64,1024,public_strassen1,9,6,0.951933,0.944600,0.984950,2.3e-07
+512,512,32,1024,64,1024,openblas,9,6,1.022667,1.002250,1.076917,9.28e-08
+512,512,32,1024,64,1024,leaf,9,6,0.969283,0.946083,1.009733,2.3e-07
+129,95,65,258,130,258,public_strassen1,9,53,0.107121,0.104919,0.110142,1.17e-07
+129,95,65,258,130,258,openblas,9,53,0.101889,0.099877,0.109711,7.47e-08
+129,95,65,258,130,258,strassen1_public,9,53,0.106055,0.105121,0.111417,1.17e-07

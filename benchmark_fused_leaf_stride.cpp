@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 
 #include <cstring>
 

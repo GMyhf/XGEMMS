@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 
 #ifndef WINOGRAD_DEPTH
 #define WINOGRAD_DEPTH 1
@@ -18,7 +18,7 @@ void benchmark(Shape shape) {
         if (method == 0)
             sgemm('N', 'N', m, n, k, 1.0f, a.get(), m, b.get(), k, 0.0f, c.get(), m);
         else
-            strassen<strassen_depth>(m, n, k, a.get(), m, b.get(), k, c.get(), m);
+            sgemms<strassen_depth>(m, n, k, a.get(), m, b.get(), k, c.get(), m);
     };
 
     std::mt19937 rng(12345);

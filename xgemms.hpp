@@ -7,9 +7,11 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
-// Compile sgemm.cpp with C++17, AVX2 and FMA. Add -fopenmp to enable CPU teams.
+// sgemms (FP32) and dgemms (FP64) compute C = A*B with Strassen.
+// Compile xgemms.cpp with C++17, AVX2 and FMA. Optional OpenMP enables FP32 CPU teams.
 // Column-major SGEMM computes C = alpha*A*B + beta*C with transa = transb = 'N'.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
            float beta, float* C, int ldc);
@@ -86,7 +88,7 @@ using InputQuadrants = std::array<const float*, 4>;
 void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
                     const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc);
 
-// Single FP64 leaf, linked from dgemm.cpp (C++17, AVX2, FMA). Quadrant order
+// Single FP64 leaf, linked from xgemms.cpp (C++17, AVX2, FMA). Quadrant order
 // is 11, 12, 21, 22. Each A is rows x k, B is k x cols and C is rows x cols,
 // column-major with element strides. Outputs are disjoint from each other and
 // from the inputs. All four outputs are overwritten, including zeros for k=0.
@@ -105,9 +107,25 @@ void gemm(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
           float* c, int ldc, bool accumulate);
 void store_product(int rows, int cols, const float* product, int ld, float* c, int ldc, bool add);
 
-template <int Depth>
-void recurse(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-             float* c, int ldc, float* workspace) {
+struct DoubleProductBlock { double* data; int ld; };
+inline auto workspace_products(const std::array<double*, 4>& c, int ldc, double* workspace, int rows, int cols) {
+    return workspace_products<DoubleProductBlock>(c, ldc, workspace, rows, cols);
+}
+void combine(int rows, int cols, const std::array<const double*, 4>& source, int ld, Operand operand, double* dst);
+void merge_products(int rows, int begin_col, int end_col, const std::array<DoubleProductBlock, ProductCount>& products,
+                    const std::array<double*, 4>& c, int ldc);
+void gemm(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc, bool accumulate);
+void store_product(int rows, int cols, const double* product, int ld, double* c, int ldc, bool add);
+
+inline void leaf(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc) {
+    const int mh = m / 2, nh = n / 2, kh = k / 2;
+    dgemm_multi_io(mh, nh, kh, quadrants(a, mh, kh, lda), lda, quadrants(b, kh, nh, ldb), ldb,
+                   quadrants(c, mh, nh, ldc), ldc);
+}
+
+template <int Depth, typename T = float>
+void recurse(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
+             T* c, int ldc, T* workspace) {
     if constexpr (Depth == 1) {
         leaf(m, n, k, a, lda, b, ldb, c, ldc);
     } else {
@@ -115,16 +133,16 @@ void recurse(int m, int n, int k, const float* a, int lda, const float* b, int l
         const auto qa = quadrants(a, mh, kh, lda);
         const auto qb = quadrants(b, kh, nh, ldb);
         const auto qc = quadrants(c, mh, nh, ldc);
-        float* sum_a = workspace;
-        float* sum_b = sum_a + static_cast<std::size_t>(mh) * kh;
-        float* product_workspace = sum_b + static_cast<std::size_t>(kh) * nh;
+        T* sum_a = workspace;
+        T* sum_b = sum_a + static_cast<std::size_t>(mh) * kh;
+        T* product_workspace = sum_b + static_cast<std::size_t>(kh) * nh;
         const auto products = workspace_products(qc, ldc, product_workspace, mh, nh);
-        float* child_workspace = product_workspace + 3 * static_cast<std::size_t>(mh) * nh;
+        T* child_workspace = product_workspace + 3 * static_cast<std::size_t>(mh) * nh;
 
         for (std::size_t i = 0; i < schedule.size(); ++i) {
             const auto [left, right] = schedule[i];
-            const float* lhs = qa[left.first];
-            const float* rhs = qb[right.first];
+            const T* lhs = qa[left.first];
+            const T* rhs = qb[right.first];
             int left_stride = lda, right_stride = ldb;
             if (left.operation != Combine::Copy) {
                 combine(mh, kh, qa, lda, left, sum_a);
@@ -170,27 +188,31 @@ struct ShapePlan {
 
 using AlignedKernel = void (*)(int, int, int, const float*, int, const float*, int, float*, int, float*);
 
-template <typename Visit>
+template <typename T = float, typename Visit>
 void visit_blocks(Block block, const Visit& visit) {
     const auto [row, col, inner, m, n, k, max_depth, accumulate] = block;
     if (m == 0 || n == 0 || k == 0)
         return;
 
     for (int depth = max_depth; depth > 0; --depth) {
-        const int multiple = 32 << depth;
-        if ((std::min)({m, n, k}) < multiple)
-            continue;
-        // Shallow blocks can use the kernel's exact SIMD widths. In deep
-        // trees retain whole 32-wide panels across the many small leaves.
-        const int col_step = depth <= 3 ? 2 << depth : multiple;
-        const int inner_step = depth <= 3 ? 8 << depth : multiple;
+        // FP64 handles arbitrary quadrant sizes. FP32 consumes 32 x 2 x 8 per leaf.
+        constexpr bool fp64 = std::is_same_v<T, double>;
+        const int multiple = (fp64 ? 1 : 32) << depth;
+        const int col_step = fp64 || depth > 3 ? multiple : 2 << depth;
+        const int inner_step = fp64 || depth > 3 ? multiple : 8 << depth;
+        if constexpr (fp64) {
+            if ((std::min)({m, n, k}) / (1 << depth) < 8) continue;
+        } else {
+            const bool skinny_leaf = depth == 1 && k == 32 && m >= 256 && n >= 128;
+            if (!skinny_leaf && (std::min)({m, n, k}) < multiple) continue;
+        }
         const int m0 = m - m % multiple, n0 = n - n % col_step, k0 = k - k % inner_step;
 
         visit(Block{row, col, inner, m0, n0, k0, depth, accumulate});
         // Finish the top-left dot products, then visit disjoint output strips.
-        visit_blocks(Block{row, col, inner + k0, m0, n0, k - k0, depth - 1, true}, visit);
-        visit_blocks(Block{row, col + n0, inner, m0, n - n0, k, depth - 1, accumulate}, visit);
-        visit_blocks(Block{row + m0, col, inner, m - m0, n, k, depth - 1, accumulate}, visit);
+        visit_blocks<T>(Block{row, col, inner + k0, m0, n0, k - k0, depth - 1, true}, visit);
+        visit_blocks<T>(Block{row, col + n0, inner, m0, n - n0, k, depth - 1, accumulate}, visit);
+        visit_blocks<T>(Block{row + m0, col, inner, m - m0, n, k, depth - 1, accumulate}, visit);
         return;
     }
 
@@ -359,9 +381,39 @@ inline void multiply_panels(ShapePlan plan, const float* a, int lda, const float
         gemm(m - m0, n, k, a + m0, lda, b, ldb, c + m0, ldc, false);
 }
 
-template <std::size_t... Index>
+template <typename T = float, std::size_t... Index>
 constexpr auto aligned_kernels(std::index_sequence<Index...>) {
-    return std::array{&recurse<Index + 1>...};
+    return std::array{&recurse<Index + 1, T>...};
+}
+
+template <typename T, typename Kernels>
+void multiply_blocks(Block full, const T* a, int lda, const T* b, int ldb, T* c, int ldc, const Kernels& kernels) {
+    std::size_t workspace_size = 0, product_size = 0;
+    visit_blocks<T>(full, [&](const Block& block) {
+        workspace_size = (std::max)(workspace_size, workspace_elements(block.m, block.n, block.k, block.depth));
+        if (block.depth > 0 && block.accumulate)
+            product_size = (std::max)(product_size, static_cast<std::size_t>(block.m) * block.n);
+    });
+    std::unique_ptr<T[]> workspace(workspace_size ? new T[workspace_size] : nullptr);
+    std::unique_ptr<T[]> product(product_size ? new T[product_size] : nullptr);
+
+    visit_blocks<T>(full, [&](const Block& block) {
+        const auto [row, col, inner, rows, cols, width, depth, accumulate] = block;
+        const T* lhs = a + row + static_cast<std::size_t>(inner) * lda;
+        const T* rhs = b + inner + static_cast<std::size_t>(col) * ldb;
+        T* dst = c + row + static_cast<std::size_t>(col) * ldc;
+        if (depth == 0) {
+            gemm(rows, cols, width, lhs, lda, rhs, ldb, dst, ldc, accumulate);
+            return;
+        }
+
+        // Strassen uses its output quadrants as scratch, so preserve C for K updates.
+        T* output = accumulate ? product.get() : dst;
+        const int output_stride = accumulate ? rows : ldc;
+        kernels[depth - 1](rows, cols, width, lhs, lda, rhs, ldb, output, output_stride, workspace.get());
+        if (accumulate)
+            store_product(rows, cols, output, rows, dst, ldc, true);
+    });
 }
 
 template <int Depth>
@@ -382,33 +434,7 @@ void multiply_unaligned(int m, int n, int k, const float* a, int lda, const floa
             depth_limit = max_depth;
         }
     }
-    const Block full{0, 0, 0, m, n, k, depth_limit, false};
-    std::size_t workspace_size = 0, product_size = 0;
-    visit_blocks(full, [&](const Block& block) {
-        workspace_size = (std::max)(workspace_size, workspace_elements(block.m, block.n, block.k, block.depth));
-        if (block.depth > 0 && block.accumulate)
-            product_size = (std::max)(product_size, static_cast<std::size_t>(block.m) * block.n);
-    });
-    std::unique_ptr<float[]> workspace(workspace_size ? new float[workspace_size] : nullptr);
-    std::unique_ptr<float[]> product(product_size ? new float[product_size] : nullptr);
-
-    visit_blocks(full, [&](const Block& block) {
-        const auto [row, col, inner, rows, cols, width, depth, accumulate] = block;
-        const float* lhs = a + row + static_cast<std::size_t>(inner) * lda;
-        const float* rhs = b + inner + static_cast<std::size_t>(col) * ldb;
-        float* dst = c + row + static_cast<std::size_t>(col) * ldc;
-        if (depth == 0) {
-            gemm(rows, cols, width, lhs, lda, rhs, ldb, dst, ldc, accumulate);
-            return;
-        }
-
-        // Strassen uses its output quadrants as scratch, so preserve C for K updates.
-        float* output = accumulate ? product.get() : dst;
-        const int output_stride = accumulate ? rows : ldc;
-        kernels[depth - 1](rows, cols, width, lhs, lda, rhs, ldb, output, output_stride, workspace.get());
-        if (accumulate)
-            store_product(rows, cols, output, rows, dst, ldc, true);
-    });
+    multiply_blocks(Block{0, 0, 0, m, n, k, depth_limit, false}, a, lda, b, ldb, c, ldc, kernels);
 }
 
 // Serial calls directly instantiate their requested depth. Worker tiles use
@@ -528,8 +554,7 @@ inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, cons
 // Column-major C = A*B. A, B and C are disjoint.
 // Depth is the maximum recursion depth. Serial aligned shapes use every level.
 template <int Depth = 1>
-void strassen(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-              float* c, int ldc) {
+void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
     static_assert(Depth >= 1 && Depth <= std::numeric_limits<int>::digits - 6,
                   "Depth must be positive and leave room for a 32-wide leaf in int dimensions");
     if (m < 0 || n < 0 || k < 0)
@@ -560,8 +585,39 @@ void strassen(int m, int n, int k, const float* a, int lda, const float* b, int 
 // Row-major C = A*B with disjoint matrices. Row strides are in float elements.
 // For compact matrices, lda = k, ldb = n and ldc = n.
 template <int Depth = 1>
-inline void strassen_row_major(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-                               float* c, int ldc) {
+inline void sgemms_row_major(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
+                             float* c, int ldc) {
     // The same buffers represent C^T = B^T * A^T in column-major order.
-    strassen<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+    sgemms<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+}
+
+// Single-threaded column-major FP64 C = A*B. Depth is the maximum recursion depth.
+// The default selects a depth from the shape. Explicit depths keep eligible cores at that depth.
+template <int Depth = 0>
+void dgemms(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc) {
+    static_assert(Depth >= 0 && Depth <= 25, "Unsupported Strassen depth");
+    if (m < 0 || n < 0 || k < 0) throw std::invalid_argument("M, N and K must be nonnegative");
+    if (m == 0 || n == 0) return;
+    if (ldc < m || (k != 0 && (lda < m || ldb < k))) throw std::invalid_argument("Leading dimensions are too small");
+    constexpr int limit = Depth ? Depth : 8;
+    constexpr auto kernels = strassen_detail::aligned_kernels<double>(std::make_index_sequence<limit>{});
+    int depth = limit;
+    if constexpr (!Depth) {
+        depth = 1;
+        const int shortest = (std::min)({m, n, k});
+        if (shortest >= 768)
+            while (depth < limit && shortest / (1 << depth) >= 256) ++depth;
+    }
+    if (k == 0) {
+        for (int j = 0; j < n; ++j) std::fill_n(c + std::size_t(j) * ldc, m, 0.0);
+        return;
+    }
+    strassen_detail::multiply_blocks(strassen_detail::Block{0, 0, 0, m, n, k, depth, false},
+                                     a, lda, b, ldb, c, ldc, kernels);
+}
+
+template <int Depth = 0>
+inline void dgemms_row_major(int m, int n, int k, const double* a, int lda, const double* b, int ldb,
+                             double* c, int ldc) {
+    dgemms<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
 }

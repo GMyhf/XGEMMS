@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 
 #include <string_view>
 
@@ -56,7 +56,7 @@ int wmain(int argc, wchar_t** argv) {
                 sgemm(102, 111, 111, size, size, size, 1.0f, a.get(), size,
                       b.get(), size, 0.0f, c.get(), size);
             else
-                strassen<5>(size, size, size, a.get(), size, b.get(), size, c.get(), size);
+                sgemms<5>(size, size, size, a.get(), size, b.get(), size, c.get(), size);
         };
         std::vector<std::pair<int, int>> points;
         for (int row : {0, size / 2 - 1, size / 2, size - 1})

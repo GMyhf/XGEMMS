@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 #include <immintrin.h>
 #include <omp.h>
 #include <cstring>
@@ -37,7 +37,7 @@ class FloatUpdate {
             for (int i = 0; i < rows; ++i)
                 for (int p = 0; p < k; ++p)
                     left[i * k + p] = static_cast<float>(a[size_t(base + i) * lda + p]);
-            strassen_row_major<6>(rows, n, k, left, k, right.get(), n, product.get(), n);
+            sgemms_row_major<6>(rows, n, k, left, k, right.get(), n, product.get(), n);
             for (int i = 0; i < rows; ++i) {
                 auto *dst = c + size_t(base + i) * ldc;
                 auto *src = product.get() + size_t(i) * n;

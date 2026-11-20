@@ -1,5 +1,5 @@
 #include "benchmark_support.hpp"
-#include "strassen.hpp"
+#include "xgemms.hpp"
 
 #include <omp.h>
 #include <cwchar>
@@ -26,8 +26,8 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring_view mode = argc == 9 ? argv[8] : L"both";
         if (mode != L"both" && mode != L"strassen" && mode != L"openblas")
             throw std::invalid_argument("Unknown benchmark method");
-        const std::array multiply{&strassen<1>, &strassen<2>, &strassen<3>, &strassen<4>,
-                                  &strassen<5>, &strassen<6>, &strassen<7>, &strassen<8>};
+        const std::array multiply{&sgemms<1>, &sgemms<2>, &sgemms<3>, &sgemms<4>,
+                                  &sgemms<5>, &sgemms<6>, &sgemms<7>, &sgemms<8>};
         if (depth > static_cast<int>(multiply.size())) throw std::invalid_argument("Depth must be 1..8");
         const auto mask = fastest_core_mask(threads);
         if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) throw std::runtime_error("Cannot set affinity");

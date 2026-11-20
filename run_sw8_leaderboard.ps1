@@ -22,7 +22,7 @@ if (-not $LogPath) {
 }
 
 Set-Location -LiteralPath $PSScriptRoot
-& clang++ -std=c++17 -O3 -mavx2 -mfma -fopenmp benchmark_sw8.cpp sgemm.cpp -o $exe
+& clang++ -std=c++17 -O3 -mavx2 -mfma -fopenmp benchmark_sw8.cpp xgemms.cpp -o $exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "Running 8-thread SW/OpenBLAS $Mode sweep from $StartSize^3 through $MaxSize^3"
 Write-Host "Results: $LogPath"
