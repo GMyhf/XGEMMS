@@ -140,6 +140,8 @@ static void reused_dgemms(int m, int n, int k, const double* a, int lda, const d
 }
 
 static void check_schedules() {
+    // M7's last K panel reconstructs four strided quadrants, including a short column tile.
+    check_schedule<float>({256, 188, 304}, false, strassen_detail::leaf);
     for (Shape shape : {Shape{0,7,5}, {3,0,4}, {7,9,0}, {1,13,517}, {57,1,37},
                         {65,67,63}, {99,89,97}, {289,293,287}}) {
         check_schedule<double>(shape, false, dgemms<5>);

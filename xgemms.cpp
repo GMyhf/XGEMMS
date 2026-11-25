@@ -13,66 +13,72 @@
 
 #include "xgemms.hpp"
 
-enum class GemmMode { Plain, Accumulate };
-
-template <int Columns, GemmMode Mode = GemmMode::Plain, int OutputCount>
-static inline void update_16xn(int kb, __m256 alpha, const float* a, size_t a_stride, const float* b, int ldb,
-                               float beta, float* const (&outputs)[OutputCount], int ldc, size_t tile_offset) {
-    const __m256 beta_vec = _mm256_set1_ps(beta);
-    __m256 top[Columns], bottom[Columns];
+template <int Width, bool Scale = false>
+static inline void microkernel(int k, const float* a, size_t lda, const float* b, size_t ldb,
+                               const float* prior, int prior_ld, float* dst, int ld, float beta, float alpha = 1.0f) {
+    __m256 top[Width], bottom[Width];
 #pragma GCC unroll 6
-    for (int col = 0; col < Columns; ++col) {
-        if (beta == 0.0f) {
-            top[col] = _mm256_setzero_ps();
-            bottom[col] = _mm256_setzero_ps();
-        } else {
-            const float* dst = outputs[0] + tile_offset + (size_t)col * ldc;
-            top[col] = _mm256_loadu_ps(dst);
-            bottom[col] = _mm256_loadu_ps(dst + 8);
-            if (beta != 1.0f) {
-                top[col] = _mm256_mul_ps(beta_vec, top[col]);
-                bottom[col] = _mm256_mul_ps(beta_vec, bottom[col]);
+    for (int j = 0; j < Width; ++j) {
+        top[j] = bottom[j] = _mm256_setzero_ps();
+        if (beta != 0) {
+            const float* col = prior + size_t(j) * prior_ld;
+            top[j] = _mm256_loadu_ps(col);
+            bottom[j] = _mm256_loadu_ps(col + 8);
+            if constexpr (Scale) {
+                if (beta != 1) {
+                    top[j] = _mm256_mul_ps(top[j], _mm256_set1_ps(beta));
+                    bottom[j] = _mm256_mul_ps(bottom[j], _mm256_set1_ps(beta));
+                }
             }
         }
     }
-    for (int kk = 0; kk < kb; ++kk) {
-        const float* src = a + kk * a_stride;
-        const __m256 a_top = _mm256_loadu_ps(src);
-        const __m256 a_bottom = _mm256_loadu_ps(src + 8);
+    for (int t = 0; t < k; ++t) {
+        const auto a0 = _mm256_loadu_ps(a + size_t(t) * lda);
+        const auto a1 = _mm256_loadu_ps(a + size_t(t) * lda + 8);
 #pragma GCC unroll 6
-        for (int col = 0; col < Columns; ++col) {
-            __m256 b_vec = _mm256_broadcast_ss(b + (size_t)col * ldb + kk);
-            if constexpr (Mode == GemmMode::Plain)
-                b_vec = _mm256_mul_ps(alpha, b_vec);
-            top[col] = _mm256_fmadd_ps(a_top, b_vec, top[col]);
-            bottom[col] = _mm256_fmadd_ps(a_bottom, b_vec, bottom[col]);
+        for (int j = 0; j < Width; ++j) {
+            auto bj = _mm256_broadcast_ss(b + size_t(j) * ldb + t);
+            if constexpr (Scale) bj = _mm256_mul_ps(_mm256_set1_ps(alpha), bj);
+            top[j] = _mm256_fmadd_ps(a0, bj, top[j]);
+            bottom[j] = _mm256_fmadd_ps(a1, bj, bottom[j]);
         }
     }
 #pragma GCC unroll 6
-    for (int col = 0; col < Columns; ++col) {
-        const size_t offset = tile_offset + static_cast<size_t>(col) * ldc;
-        for (int out = 0; out < OutputCount; ++out) {
-            float* dst = outputs[out] + offset;
-            _mm256_storeu_ps(dst, top[col]);
-            _mm256_storeu_ps(dst + 8, bottom[col]);
-        }
+    for (int j = 0; j < Width; ++j) {
+        float* out = dst + size_t(j) * ld;
+        _mm256_storeu_ps(out, top[j]);
+        _mm256_storeu_ps(out + 8, bottom[j]);
     }
 }
 
-template <GemmMode Mode, int OutputCount>
-static inline void update_32xn(int columns, int kb, __m256 alpha, const float* a, size_t a_stride,
-                               const float* b, int ldb, float beta, float* const (&outputs)[OutputCount],
-                               int ldc, size_t offset) {
-    // Tile widths are even, so each block has 2, 4 or 6 columns.
-    for (int row = 0; row < 32; row += 16) {
-        const float* a_rows = a ? a + row : nullptr;
-        const size_t c_offset = offset + row;
-        if (columns == 6)
-            update_16xn<6, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
-        else if (columns == 4)
-            update_16xn<4, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
-        else
-            update_16xn<2, Mode>(kb, alpha, a_rows, a_stride, b, ldb, beta, outputs, ldc, c_offset);
+template <int Width>
+static inline void microkernel(int k, const double* a, size_t lda, const double* b, size_t ldb,
+                               const double* prior, int prior_ld, double* dst, int ld, bool add) {
+    __m256d top[Width], bottom[Width];
+#pragma GCC unroll 6
+    for (int j = 0; j < Width; ++j) {
+        top[j] = bottom[j] = _mm256_setzero_pd();
+        if (add) {
+            const double* col = prior + size_t(j) * prior_ld;
+            top[j] = _mm256_loadu_pd(col);
+            bottom[j] = _mm256_loadu_pd(col + 4);
+        }
+    }
+    for (int t = 0; t < k; ++t) {
+        const auto a0 = _mm256_loadu_pd(a + size_t(t) * lda);
+        const auto a1 = _mm256_loadu_pd(a + size_t(t) * lda + 4);
+#pragma GCC unroll 6
+        for (int j = 0; j < Width; ++j) {
+            const auto bj = _mm256_broadcast_sd(b + size_t(j) * ldb + t);
+            top[j] = _mm256_fmadd_pd(a0, bj, top[j]);
+            bottom[j] = _mm256_fmadd_pd(a1, bj, bottom[j]);
+        }
+    }
+#pragma GCC unroll 6
+    for (int j = 0; j < Width; ++j) {
+        double* out = dst + size_t(j) * ld;
+        _mm256_storeu_pd(out, top[j]);
+        _mm256_storeu_pd(out + 4, bottom[j]);
     }
 }
 
@@ -82,12 +88,10 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
     static_assert(KC > 0);
     constexpr int tile_m = 32, tile_n = 48;
     const int depth = alpha == 0.0f ? 0 : k;
-    const __m256 alpha_vec = _mm256_set1_ps(alpha);
     // On this L1D, these column strides cycle through at most two sets.
     const bool pack_a = lda % 512 == 0;
     const size_t a_stride = pack_a ? tile_m : lda;
     alignas(64) float packed_a[KC * tile_m];
-    float* const outputs[] = {C};
     for (int j = 0; j < n; j += tile_n) {
         const int tile_cols = std::min(tile_n, n - j);
         for (int i = 0; i < m; i += tile_m) {
@@ -110,8 +114,13 @@ static void sgemm_nn(int m, int n, int k, float alpha, const float* A, int lda, 
                     const int columns = std::min(6, tile_cols - col);
                     const float* b = kb != 0 ? B + static_cast<size_t>(j + col) * ldb + p : nullptr;
                     const size_t offset = static_cast<size_t>(j + col) * ldc + i;
-                    update_32xn<GemmMode::Plain>(columns, kb, alpha_vec, a_panel, a_stride,
-                                                 b, ldb, chunk_beta, outputs, ldc, offset);
+                    for (int r = 0; r < tile_m; r += 16) {
+                        const float* lhs = kb ? a_panel + r : nullptr;
+                        float* dst = C + offset + r;
+                        if (columns == 6) microkernel<6, true>(kb, lhs, a_stride, b, ldb, dst, ldc, dst, ldc, chunk_beta, alpha);
+                        else if (columns == 4) microkernel<4, true>(kb, lhs, a_stride, b, ldb, dst, ldc, dst, ldc, chunk_beta, alpha);
+                        else microkernel<2, true>(kb, lhs, a_stride, b, ldb, dst, ldc, dst, ldc, chunk_beta, alpha);
+                    }
                 }
                 p += kb;
             } while (p < depth);
@@ -272,135 +281,205 @@ void store_product(int rows, int cols, const float* product, int ld, float* __re
     }
 }
 
-template <Combine Operation>
-static inline __m256 pack_operand(const float* first, const float* second, size_t offset) {
-    const auto left = _mm256_loadu_ps(first + offset);
-    if constexpr (Operation == Combine::Copy)
-        return left;
-    else if constexpr (Operation == Combine::Add)
-        return _mm256_add_ps(left, _mm256_loadu_ps(second + offset));
-    else
-        return _mm256_sub_ps(left, _mm256_loadu_ps(second + offset));
+template <Combine Op, typename T>
+static inline void pack_geam(int count, const T* x, const T* y, T* __restrict dst) {
+    for (int i = 0; i < count; ++i) {
+        if constexpr (Op == Combine::Add) dst[i] = x[i] + y[i];
+        else if constexpr (Op == Combine::Subtract) dst[i] = x[i] - y[i];
+        else dst[i] = x[i];
+    }
 }
 
-template <int KC, int TileColumns, Combine AOp, Combine BOp>
-static void product_tile(int m, int n, int k, const float* a1, const float* a2, int lda,
-                         const float* b1, const float* b2, int ldb, ProductBlock result) {
-    constexpr int tile_m = 32;
-    const __m256 one = _mm256_set1_ps(1.0f);
-    alignas(64) float packed_a[KC * tile_m];
-    alignas(64) float packed_b[KC * TileColumns];
-    float* const outputs[] = {result.data};
+// A product can already occupy its output quadrant; read all seven values before storing.
+template <typename T>
+static inline void reconstruct(int count, const T* m1, const T* m2, const T* m3, const T* m4,
+                               const T* m5, const T* m6, const T* m7, T* c11, T* c12, T* c21, T* c22) {
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+    for (int i = 0; i < count; ++i) {
+        const T r11 = (m1[i] + m4[i]) + (m7[i] - m5[i]);
+        const T r12 = m3[i] + m5[i], r21 = m2[i] + m4[i];
+        const T r22 = (m1[i] - m2[i]) + (m3[i] + m6[i]);
+        c11[i] = r11;
+        c12[i] = r12;
+        c21[i] = r21;
+        c22[i] = r22;
+    }
+}
 
-    for (int p = 0; p < k; p += KC) {
+// The two packers evaluate input GEAMs. The optional output GEAM receives
+// a completed microtile column exactly once, after its last K panel.
+template <int KC, int Cols, typename T, class PackA, class PackB, class Finish>
+static void gemm_geam(int rows, int cols, int k, int lda, int ldb, T* product, int pitch,
+                      const PackA& pack_a, const PackB& pack_b, const Finish& finish) {
+    constexpr bool has_output_geam = !std::is_same_v<Finish, std::nullptr_t>;
+    constexpr int mr = 64 / sizeof(T);
+    // Pack two register tiles at a time. The FP32 scheduler supplies full 32-row panels.
+    constexpr int pack_rows = 2 * mr;
+    alignas(64) T pa[KC * pack_rows], pb[KC * Cols];
+    for (int p = 0; p < k;) {
         const int kb = std::min(KC, k - p);
-        const float beta = p == 0 ? 0.0f : 1.0f;
-        for (int col = 0; col < n; ++col) {
-            const auto offset = static_cast<size_t>(col) * ldb + p;
-            for (int kk = 0; kk < kb; kk += 8) {
-                const auto value = pack_operand<BOp>(b1, b2, offset + kk);
-                _mm256_storeu_ps(packed_b + col * KC + kk, value);
-            }
+        const bool last = kb == k - p;
+        for (int j = 0; j < cols; ++j) {
+            const size_t src = size_t(j) * ldb + p;
+            pack_b(src, kb, pb + j * KC);
         }
-        for (int i = 0; i < m; i += tile_m) {
-            for (int kk = 0; kk < kb; ++kk) {
-                const auto offset = static_cast<size_t>(p + kk) * lda + i;
-                for (int row = 0; row < tile_m; row += 8) {
-                    const auto value = pack_operand<AOp>(a1, a2, offset + row);
-                    _mm256_storeu_ps(packed_a + kk * tile_m + row, value);
+        for (int row = 0; row < rows; row += pack_rows) {
+            const int active = std::is_same_v<T, float> ? pack_rows : std::min(pack_rows, rows - row);
+            if (active == pack_rows) {
+                for (int t = 0; t < kb; ++t) {
+                    const size_t src = size_t(p + t) * lda + row;
+                    pack_a(src, pack_rows, pa + t * pack_rows);
+                }
+            } else {
+                for (int t = 0; t < kb; ++t) {
+                    const size_t src = size_t(p + t) * lda + row;
+                    T* dest = pa + t * pack_rows;
+                    pack_a(src, active, dest);
+                    std::fill(dest + active, dest + pack_rows, T{});
                 }
             }
-            for (int col = 0; col < n; col += 6) {
-                const int columns = std::min(6, n - col);
-                const auto offset = static_cast<size_t>(col) * result.ld + i;
-                update_32xn<GemmMode::Accumulate>(columns, kb, one, packed_a, tile_m, packed_b + col * KC,
-                                                  KC, beta, outputs, result.ld, offset);
+            for (int col = 0; col < cols;) {
+                const int left_cols = cols - col;
+                const int width = left_cols >= 6 ? 6 : left_cols >= 4 ? 4 : left_cols >= 2 ? 2 : 1;
+                const T* rhs = pb + col * KC;
+                for (int r = 0; r < active; r += mr) {
+                    const int live = std::min(mr, active - r);
+                    const T* lhs = pa + r;
+                    T* dst = product + size_t(col) * pitch + row + r;
+                    const T* prev = dst;
+                    int prev_ld = pitch;
+                    alignas(64) T edge[6 * mr];
+                    if (live < mr && p) {
+                        for (int j = 0; j < width; ++j) {
+                            T* to = edge + j * mr;
+                            std::copy_n(dst + size_t(j) * pitch, live, to);
+                            std::fill(to + live, to + mr, T{});
+                        }
+                        prev = edge;
+                        prev_ld = mr;
+                    }
+                    const bool post = has_output_geam && last;
+                    T* result = post || live < mr ? edge : dst;
+                    const int ld = result == edge ? mr : pitch;
+                    if (width == 6) microkernel<6>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
+                    else if (width == 4) microkernel<4>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
+                    else if (width == 2) microkernel<2>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
+                    else microkernel<1>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
+                    if constexpr (has_output_geam) {
+                        if (last) {
+                            for (int j = 0; j < width; ++j)
+                                finish(row + r, col + j, live, edge + j * mr);
+                            continue;
+                        }
+                    }
+                    if (live < mr) {
+                        for (int j = 0; j < width; ++j)
+                            std::copy_n(edge + j * mr, live, dst + size_t(j) * pitch);
+                    }
+                }
+                col += width;
             }
         }
+        p += kb;
     }
 }
 
-template <int KC, int TileColumns, std::size_t Index>
-static void run_product(int m, int n, int k, const InputQuadrants& a, int lda,
-                        const InputQuadrants& b, int ldb, ProductBlock result) {
-    constexpr auto left = schedule[Index].a;
-    constexpr auto right = schedule[Index].b;
-    product_tile<KC, TileColumns, left.operation, right.operation>(
-        m, n, k, a[left.first], a[left.second], lda, b[right.first], b[right.second], ldb, result);
-}
-
-template <int KC, int TileColumns, std::size_t... Index>
-static constexpr auto product_kernels(std::index_sequence<Index...>) {
-    return std::array{&run_product<KC, TileColumns, Index>...};
-}
-
-void multiply_product_256(int index, const InputQuadrants& a, int lda, const InputQuadrants& b,
-                          int ldb, ProductBlock result) {
-    // Pack the full K dimension once and write directly from registers.
-    constexpr auto kernels = product_kernels<256, 256>(std::make_index_sequence<ProductCount>{});
-    kernels[index](256, 256, 256, a, lda, b, ldb, result);
-}
-
-void merge_products(int rows, int begin_col, int end_col, const ProductBlocks& products,
-                    const std::array<float*, 4>& c, int ldc) {
-    for (int col = begin_col; col < end_col; ++col) {
-        const auto offset = static_cast<size_t>(col) * ldc;
-        std::array<const float*, ProductCount> src;
-        for (std::size_t i = 0; i < src.size(); ++i)
-            src[i] = products[i].data + static_cast<size_t>(col) * products[i].ld;
-        for (int row = 0; row < rows; row += 8) {
-            const auto m1 = _mm256_loadu_ps(src[M1] + row);
-            const auto m2 = _mm256_loadu_ps(src[M2] + row);
-            const auto m3 = _mm256_loadu_ps(src[M3] + row);
-            const auto m4 = _mm256_loadu_ps(src[M4] + row);
-            const auto m5 = _mm256_loadu_ps(src[M5] + row);
-            const auto m6 = _mm256_loadu_ps(src[M6] + row);
-            const auto m7 = _mm256_loadu_ps(src[M7] + row);
-            // Pair the four-term sums and read every product before overwriting C.
-            const auto c11 = _mm256_add_ps(_mm256_add_ps(m1, m4), _mm256_sub_ps(m7, m5));
-            const auto c22 = _mm256_add_ps(_mm256_sub_ps(m1, m2), _mm256_add_ps(m3, m6));
-            _mm256_storeu_ps(c[Q11] + offset + row, c11);
-            _mm256_storeu_ps(c[Q12] + offset + row, _mm256_add_ps(m3, m5));
-            _mm256_storeu_ps(c[Q21] + offset + row, _mm256_add_ps(m2, m4));
-            _mm256_storeu_ps(c[Q22] + offset + row, c22);
+template <Product P, int KC, int Cols, bool Reconstruct, typename T>
+static void strassen_product(int rows, int cols, int k, const std::array<const T*, 4>& a, int lda,
+                             const std::array<const T*, 4>& b, int ldb, const std::array<T*, 4>& c, int ldc,
+                             T* dst, int pitch, const T* scratch) {
+    constexpr auto left = schedule[P].a, right = schedule[P].b;
+    const auto pack_a = [&](size_t src, int n, T* to) {
+        pack_geam<left.operation>(n, a[left.first] + src, a[left.second] + src, to);
+    };
+    const auto pack_b = [&](size_t src, int n, T* to) {
+        pack_geam<right.operation>(n, b[right.first] + src, b[right.second] + src, to);
+    };
+    if constexpr (Reconstruct && P == M7) {
+        const auto finish = [&](int row, int col, int n, const T* m7) {
+            const size_t out = size_t(col) * ldc + row;
+            const T* m1 = scratch + size_t(col) * rows + row;
+            const T* m4 = m1 + size_t(rows) * cols;
+            const T* m5 = m4 + size_t(rows) * cols;
+            reconstruct(n, m1, c[Q22] + out, c[Q11] + out, m4, m5, c[Q12] + out, m7,
+                        c[Q11] + out, c[Q12] + out, c[Q21] + out, c[Q22] + out);
+        };
+        if constexpr (std::is_same_v<T, double>) {
+            // For one short K panel, run the same output GEAM on contiguous tile columns.
+            if (k <= KC) {
+                gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, nullptr);
+                for (int j = 0; j < cols; ++j) finish(0, j, rows, dst + size_t(j) * pitch);
+                return;
+            }
         }
+        gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, finish);
+    } else {
+        gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, nullptr);
     }
 }
 
-template <Combine Operation>
-static void combine_blocks(int rows, int cols, const float* first, const float* second, int ld, float* dst, int dst_ld) {
-    for (int col = 0; col < cols; ++col) {
-        const auto offset = static_cast<size_t>(col) * ld;
-        auto* packed = dst + static_cast<size_t>(col) * dst_ld;
-        for (int row = 0; row < rows; row += 8)
-            _mm256_storeu_ps(packed + row, pack_operand<Operation>(first, second, offset + row));
-    }
+template <int KC, int Cols, bool Reconstruct, typename T, std::size_t... I>
+static constexpr auto product_kernels(std::index_sequence<I...>) {
+    return std::array{&strassen_product<static_cast<Product>(I), KC, Cols, Reconstruct, T>...};
 }
 
-void combine(int rows, int cols, const InputQuadrants& source, int ld, Operand operand, float* dst, int dst_ld) {
-    const float* first = source[operand.first];
-    const float* second = source[operand.second];
-    if (operand.operation == Combine::Add)
-        combine_blocks<Combine::Add>(rows, cols, first, second, ld, dst, dst_ld);
-    else
-        combine_blocks<Combine::Subtract>(rows, cols, first, second, ld, dst, dst_ld);
-}
-
-template <int KC, int TileColumns, int TileRows>
-static void leaf_tile(int rows, int cols, int k, const InputQuadrants& a, int lda, int row,
-                      const InputQuadrants& b, int ldb, int col, const std::array<float*, 4>& c, int ldc) {
-    constexpr auto kernels = product_kernels<KC, TileColumns>(std::make_index_sequence<ProductCount>{});
-    alignas(64) float scratch[3 * TileRows * TileColumns];
+// Four products use C as workspace; M1, M4 and M5 stay in tile-local storage.
+// M7 reconstructs all four quadrants from completed products.
+template <int KC, int Cols, int Rows, typename T>
+static void leaf_tile(int rows, int cols, int k, const std::array<const T*, 4>& a, int lda, int row,
+                      const std::array<const T*, 4>& b, int ldb, int col, const std::array<T*, 4>& c, int ldc) {
     auto qa = a;
     auto qb = b;
     auto qc = c;
     for (auto& ptr : qa) ptr += row;
-    for (auto& ptr : qb) ptr += static_cast<size_t>(col) * ldb;
-    for (auto& ptr : qc) ptr += row + static_cast<size_t>(col) * ldc;
-    const auto products = workspace_products(qc, ldc, scratch, rows, cols);
-    for (std::size_t i = 0; i < kernels.size(); ++i)
-        kernels[i](rows, cols, k, qa, lda, qb, ldb, products[i]);
-    merge_products(rows, 0, cols, products, qc, ldc);
+    for (auto& ptr : qb) ptr += size_t(col) * ldb;
+    for (auto& ptr : qc) ptr += size_t(col) * ldc + row;
+    alignas(64) T scratch[3 * Rows * Cols];
+    const auto dst = workspace_products(qc, ldc, scratch, rows, cols);
+    constexpr auto products = product_kernels<KC, Cols, true, T>(std::make_index_sequence<ProductCount>{});
+    for (int i = 0; i < ProductCount; ++i)
+        products[i](rows, cols, k, qa, lda, qb, ldb, qc, ldc, dst[i].data, dst[i].ld, scratch);
+}
+
+void multiply_product_256(int index, const InputQuadrants& a, int lda, const InputQuadrants& b, int ldb,
+                          ProductBlock result) {
+    constexpr auto products = product_kernels<256, 256, false, float>(std::make_index_sequence<ProductCount>{});
+    products[index](256, 256, 256, a, lda, b, ldb, {result.data}, result.ld, result.data, result.ld, nullptr);
+}
+
+template <typename Block, typename T>
+static void merge_columns(int rows, int begin, int end, const std::array<Block, ProductCount>& p,
+                          const std::array<T*, 4>& c, int ldc) {
+    for (int j = begin; j < end; ++j) {
+        const T* m[ProductCount];
+        for (int s = 0; s < ProductCount; ++s) m[s] = p[s].data + size_t(j) * p[s].ld;
+        const size_t offset = size_t(j) * ldc;
+        reconstruct(rows, m[M1], m[M2], m[M3], m[M4], m[M5], m[M6], m[M7],
+                    c[Q11] + offset, c[Q12] + offset, c[Q21] + offset, c[Q22] + offset);
+    }
+}
+
+void merge_products(int rows, int begin, int end, const ProductBlocks& p, const std::array<float*, 4>& c, int ldc) {
+    merge_columns(rows, begin, end, p, c, ldc);
+}
+
+template <typename T>
+static void combine_operand(int rows, int cols, const std::array<const T*, 4>& source, int ld,
+                            Operand op, T* dst, int dst_ld) {
+    for (int col = 0; col < cols; ++col) {
+        const T* x = source[op.first] + size_t(col) * ld;
+        const T* y = source[op.second] + size_t(col) * ld;
+        T* to = dst + size_t(col) * dst_ld;
+        if (op.operation == Combine::Add) pack_geam<Combine::Add>(rows, x, y, to);
+        else if (op.operation == Combine::Subtract) pack_geam<Combine::Subtract>(rows, x, y, to);
+        else std::copy_n(x, rows, to);
+    }
+}
+
+void combine(int rows, int cols, const InputQuadrants& src, int ld, Operand op, float* dst, int dst_ld) {
+    combine_operand(rows, cols, src, ld, op, dst, dst_ld);
 }
 
 template <int KC, int TileColumns, int TileRows>
@@ -429,6 +508,13 @@ static void fused_tiles(int mh, int nh, int kh, const InputQuadrants& qa, int ld
 
 void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
                     const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc) {
+    if (!rows || !cols) return;
+    if (!k) {
+        for (float* out : c)
+            for (int col = 0; col < cols; ++col)
+                std::fill_n(out + size_t(col) * ldc, rows, 0.0f);
+        return;
+    }
     if (rows == 128 && cols == 128 && k == 128) {
         // Pack A once across all columns of the 128-square product.
         fused_tiles<32, 128, 128>(128, 128, 128, a, lda, b, ldb, c, ldc);
@@ -441,67 +527,9 @@ void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
 
 namespace {
 
-// Pack every Strassen operand while its four source vectors are still in registers.
-template <bool Left, std::size_t Slot>
-inline __m256 combined_operand(const __m256 (&values)[4]) {
-    constexpr auto operand = Left ? schedule[Slot].a : schedule[Slot].b;
-    if constexpr (operand.operation == Combine::Add)
-        return _mm256_add_ps(values[operand.first], values[operand.second]);
-    else if constexpr (operand.operation == Combine::Subtract)
-        return _mm256_sub_ps(values[operand.first], values[operand.second]);
-    else
-        return values[operand.first];
-}
-
-template <bool Left, bool Masked = false, int Size, std::size_t... Slot>
-inline void pack_all(const InputQuadrants& src, std::size_t offset, float (&packed)[ProductCount][Size],
-                     int dst, std::index_sequence<Slot...>, __m256i mask = {}) {
-    const auto load = [&](const float* p) {
-        if constexpr (Masked) return _mm256_maskload_ps(p + offset, mask);
-        else return _mm256_loadu_ps(p + offset);
-    };
-    const __m256 values[4]{load(src[Q11]), load(src[Q12]), load(src[Q21]), load(src[Q22])};
-    (_mm256_storeu_ps(packed[Slot] + dst, combined_operand<Left, Slot>(values)), ...);
-}
-
-template <int TileRows, int TileCols>
-void fused_panel_tile(int rows, int cols, int k, const InputQuadrants& a, int lda,
-                      const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc) {
-    constexpr int mr = 32, kc = 64;
-    constexpr auto slots = std::make_index_sequence<ProductCount>{};
-    alignas(64) float scratch[3 * TileRows * TileCols];
-    alignas(64) float packed_a[ProductCount][kc * mr], packed_b[ProductCount][kc * TileCols];
-    const auto products = workspace_products(c, ldc, scratch, rows, cols);
-    for (int p = 0; p < k; p += kc) {
-        const int kb = std::min(kc, k - p);
-        const int full = kb / 8 * 8;
-        const auto mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(kb - full), _mm256_setr_epi32(0,1,2,3,4,5,6,7));
-        for (int j = 0; j < cols; ++j) {
-            const auto offset = std::size_t(j) * ldb + p;
-            for (int t = 0; t < full; t += 8)
-                pack_all<false>(b, offset + t, packed_b, j * kc + t, slots);
-            if (full < kb)
-                pack_all<false, true>(b, offset + full, packed_b, j * kc + full, slots, mask);
-        }
-        for (int row = 0; row < rows; row += mr) {
-            for (int t = 0; t < kb; ++t)
-                for (int r = 0; r < mr; r += 8)
-                    pack_all<true>(a, std::size_t(p + t) * lda + row + r, packed_a, t * mr + r, slots);
-            for (std::size_t s = 0; s < ProductCount; ++s) {
-                const auto [data, ld] = products[s];
-                float* out[]{data + row};
-                for (int j = 0; j < cols; j += 6)
-                    update_32xn<GemmMode::Accumulate>(std::min(6, cols - j), kb, _mm256_set1_ps(1.0f),
-                        packed_a[s], mr, packed_b[s] + j * kc, kc, p ? 1.0f : 0.0f, out, ld, std::size_t(j) * ld);
-            }
-        }
-    }
-    merge_products(rows, 0, cols, products, c, ldc);
-}
-
 // One job owns matching tiles in all four output quadrants. Its seven
 // products and their reconstruction stay local to the same worker.
-template <int TileRows, int TileCols = TileRows, bool PackTogether = false, typename T>
+template <int TileRows, int TileCols = TileRows, bool FullHalfK = false, typename T>
 bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
                  T* c, int ldc, int workers) {
     constexpr bool single = std::is_same_v<T, float>;
@@ -509,8 +537,8 @@ bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
     // blocks and pack just the lower boundary when the pair exceeds M.
     const int mh = single ? (m / 64 + (m % 64 > 32)) * 32 : m / 2;
     const int nh = single ? n / 4 * 2 : n / 2;
-    // The panel kernel masks its final B vector, leaving at most a rank-one update.
-    const int kh = single && !PackTogether ? k / 16 * 8 : k / 2;
+    // Long reductions take the full half K; only an odd last term needs a fringe update.
+    const int kh = single && !FullHalfK ? k / 16 * 8 : k / 2;
     if (!mh || !nh || !kh || mh >= m) return false;
     const int lower = std::min(mh, m - mh), body_m = mh + lower;
     const int row_tiles = (mh - 1) / TileRows + 1, col_tiles = (nh - 1) / TileCols + 1;
@@ -568,12 +596,7 @@ bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
                           : qc[q] + row + std::size_t(col) * ldc;
         }
         const int la = edge ? edge_rows : lda, lc = edge ? rows : ldc;
-        if constexpr (PackTogether)
-            fused_panel_tile<TileRows, TileCols>(rows, cols, kh, left, la, right, ldb, out, lc);
-        else if constexpr (single)
-            leaf_tile<128, TileCols, TileRows>(rows, cols, kh, left, la, 0, right, ldb, 0, out, lc);
-        else
-            dgemm_multi_io(rows, cols, kh, left, la, right, ldb, out, lc);
+        leaf_tile<128, TileCols, TileRows>(rows, cols, kh, left, la, 0, right, ldb, 0, out, lc);
 
         if (!edge && k == 2 * kh) continue;
         for (int q = 0; q < 4; ++q) {
@@ -597,7 +620,7 @@ bool multiply_fused_level(int m, int n, int k, const T* a, int lda, const T* b, 
                           T* c, int ldc, int workers) {
     const auto tiles = ((static_cast<long long>(m) + 255) / 256) * ((static_cast<long long>(n) + 255) / 256);
     if constexpr (std::is_same_v<T, float>) {
-        // Amortize the seven packed panels over a long reduction and a full queue of tiles.
+        // Wide queues can use 96-column tiles and the full half K.
         if (workers > 1 && k >= 1024 && (std::min)(m, n) >= 1024 && tiles >= 8LL * workers)
             return fused_level<128, 96, true>(m, n, k, a, lda, b, ldb, c, ldc, workers);
     }
@@ -661,12 +684,14 @@ void graph_product(int half, InputQuadrants a, int lda, InputQuadrants b, int ld
                 float* sa = sums.get();
                 float* sb = sa + (left.operation != Combine::Copy ? area : 0);
                 const auto prepare = [&](int col, int cols) {
-                    if constexpr (left.operation != Combine::Copy)
-                        combine_blocks<left.operation>(half, cols, a[left.first] + std::size_t(col) * lda,
-                            a[left.second] + std::size_t(col) * lda, lda, sa + std::size_t(col) * half, half);
-                    if constexpr (right.operation != Combine::Copy)
-                        combine_blocks<right.operation>(half, cols, b[right.first] + std::size_t(col) * ldb,
-                            b[right.second] + std::size_t(col) * ldb, ldb, sb + std::size_t(col) * half, half);
+                    for (int j = col; j < col + cols; ++j) {
+                        if constexpr (left.operation != Combine::Copy)
+                            pack_geam<left.operation>(half, a[left.first] + size_t(j) * lda,
+                                a[left.second] + size_t(j) * lda, sa + size_t(j) * half);
+                        if constexpr (right.operation != Combine::Copy)
+                            pack_geam<right.operation>(half, b[right.first] + size_t(j) * ldb,
+                                b[right.second] + size_t(j) * ldb, sb + size_t(j) * half);
+                    }
                 };
                 if (half >= 2048) {
                     const auto stripe = static_cast<unsigned>(std::max(1, 262144 / half));
@@ -958,156 +983,24 @@ namespace {
 using Inputs = std::array<const double*, 4>;
 using Outputs = std::array<double*, 4>;
 
-constexpr int micro_rows = 8;
-constexpr int micro_cols = 6;
-constexpr int kc = 32;
-constexpr int tile_rows = 128;
-constexpr int tile_cols = 128;
-
-template <Combine Op>
-inline void pack(int count, const double* a, const double* b, double* dst) {
-    int i = 0;
-    for (; i <= count - 4; i += 4) {
-        auto v = _mm256_loadu_pd(a + i);
-        if constexpr (Op == Combine::Add) v = _mm256_add_pd(v, _mm256_loadu_pd(b + i));
-        if constexpr (Op == Combine::Subtract) v = _mm256_sub_pd(v, _mm256_loadu_pd(b + i));
-        _mm256_storeu_pd(dst + i, v);
-    }
-    for (; i < count; ++i) {
-        if constexpr (Op == Combine::Add) dst[i] = a[i] + b[i];
-        else if constexpr (Op == Combine::Subtract) dst[i] = a[i] - b[i];
-        else dst[i] = a[i];
-    }
-}
-
-template <int Width, bool PackedB = true>
-inline void microkernel(int k, const double* a, const double* b, double* c, int ldc, bool add, int ldb = kc) {
-    constexpr int vectors = micro_rows / 4;
-    __m256d acc[Width][vectors];
-    for (int j = 0; j < Width; ++j)
-        for (int r = 0; r < vectors; ++r)
-            acc[j][r] = add ? _mm256_loadu_pd(c + std::size_t(j) * ldc + 4 * r) : _mm256_setzero_pd();
-    for (int p = 0; p < k; ++p) {
-        __m256d lhs[vectors];
-        for (int r = 0; r < vectors; ++r)
-            lhs[r] = _mm256_load_pd(a + p * micro_rows + 4 * r);
-        for (int j = 0; j < Width; ++j) {
-            const auto rhs = _mm256_broadcast_sd(b + std::size_t(j) * (PackedB ? kc : ldb) + p);
-            for (int r = 0; r < vectors; ++r)
-                acc[j][r] = _mm256_fmadd_pd(lhs[r], rhs, acc[j][r]);
-        }
-    }
-    for (int j = 0; j < Width; ++j)
-        for (int r = 0; r < vectors; ++r)
-            _mm256_storeu_pd(c + std::size_t(j) * ldc + 4 * r, acc[j][r]);
-}
-
-void update_panel(int cols, int k, const double* a, const double* b, double* c, int ldc, bool add) {
-    int col = 0;
-    for (; col <= cols - micro_cols; col += micro_cols)
-        microkernel<micro_cols>(k, a, b + col * kc, c + std::size_t(col) * ldc, ldc, add);
-    // Keep the same packed A for the last one to five columns.
-    if (cols - col >= 4) {
-        microkernel<4>(k, a, b + col * kc, c + std::size_t(col) * ldc, ldc, add);
-        col += 4;
-    }
-    if (cols - col >= 2) {
-        microkernel<2>(k, a, b + col * kc, c + std::size_t(col) * ldc, ldc, add);
-        col += 2;
-    }
-    if (col < cols)
-        microkernel<1>(k, a, b + col * kc, c + std::size_t(col) * ldc, ldc, add);
-}
-
-template <std::size_t Index>
-void product(int rows, int cols, int k, const Inputs& a, int lda, const Inputs& b, int ldb, DoubleProductBlock out) {
-    constexpr auto left = schedule[Index].a, right = schedule[Index].b;
-    alignas(64) double pa[micro_rows * kc], pb[tile_cols * kc];
-    for (int inner = 0; inner < k;) {
-        const int width = std::min(kc, k - inner);
-        for (int col = 0; col < cols; ++col) {
-            const auto offset = std::size_t(col) * ldb + inner;
-            pack<right.operation>(width, b[right.first] + offset, b[right.second] + offset, pb + col * kc);
-        }
-        int row = 0;
-        for (; row <= rows - micro_rows; row += micro_rows) {
-            for (int p = 0; p < width; ++p) {
-                const auto offset = std::size_t(inner + p) * lda + row;
-                pack<left.operation>(micro_rows, a[left.first] + offset, a[left.second] + offset, pa + p * micro_rows);
-            }
-            update_panel(cols, width, pa, pb, out.data + row, out.ld, inner != 0);
-        }
-        if (row < rows) {
-            const int tail = rows - row;
-            alignas(64) double edge[micro_rows * tile_cols];
-            for (int p = 0; p < width; ++p) {
-                const auto offset = std::size_t(inner + p) * lda + row;
-                double* dst = pa + p * micro_rows;
-                pack<left.operation>(tail, a[left.first] + offset, a[left.second] + offset, dst);
-                std::fill(dst + tail, dst + micro_rows, 0.0);
-            }
-            if (inner != 0) {
-                for (int col = 0; col < cols; ++col) {
-                    double* dst = edge + col * micro_rows;
-                    std::copy_n(out.data + std::size_t(col) * out.ld + row, tail, dst);
-                    std::fill(dst + tail, dst + micro_rows, 0.0);
-                }
-            }
-            update_panel(cols, width, pa, pb, edge, micro_rows, inner != 0);
-            for (int col = 0; col < cols; ++col)
-                std::copy_n(edge + col * micro_rows, tail, out.data + std::size_t(col) * out.ld + row);
-        }
-        inner += width;
-    }
-}
-
-template <std::size_t... I>
-constexpr auto product_kernels(std::index_sequence<I...>) {
-    return std::array{&product<I>...};
-}
-
-void merge_column(int rows, const double* m1, const double* m4, const double* m5,
-                  double* __restrict c11, double* __restrict c12,
-                  double* __restrict c21, double* __restrict c22) {
-    for (int i = 0; i < rows; ++i) {
-        // Four products already occupy their final output buffers.
-        const double m3 = c11[i], m6 = c12[i], m7 = c21[i], m2 = c22[i];
-        c11[i] = (m1[i] + m4[i]) + (m7 - m5[i]);
-        c12[i] = m3 + m5[i];
-        c21[i] = m2 + m4[i];
-        c22[i] = (m1[i] - m2) + (m3 + m6);
-    }
-}
-
 } // namespace
 
-void combine(int rows, int cols, const Inputs& source, int ld, Operand op, double* dst, int dst_ld) {
-    for (int j = 0; j < cols; ++j) {
-        const auto offset = std::size_t(j) * ld;
-        const double* a = source[op.first] + offset;
-        const double* b = source[op.second] + offset;
-        double* out = dst + std::size_t(j) * dst_ld;
-        if (op.operation == Combine::Add) pack<Combine::Add>(rows, a, b, out);
-        else if (op.operation == Combine::Subtract) pack<Combine::Subtract>(rows, a, b, out);
-        else std::copy_n(a, rows, out);
-    }
+void combine(int rows, int cols, const Inputs& src, int ld, Operand op, double* dst, int dst_ld) {
+    combine_operand(rows, cols, src, ld, op, dst, dst_ld);
 }
 
 void merge_products(int rows, int begin_col, int end_col, const std::array<DoubleProductBlock, ProductCount>& blocks,
                     const Outputs& c, int ldc) {
-    for (int j = begin_col; j < end_col; ++j) {
-        const auto src = std::size_t(j) * rows, dst = std::size_t(j) * ldc;
-        merge_column(rows, blocks[M1].data + src, blocks[M4].data + src, blocks[M5].data + src,
-                     c[Q11] + dst, c[Q12] + dst, c[Q21] + dst, c[Q22] + dst);
-    }
+    merge_columns(rows, begin_col, end_col, blocks, c, ldc);
 }
 
 void store_product(int rows, int cols, const double* src, int ld, double* c, int ldc, bool add) {
     for (int j = 0; j < cols; ++j) {
         double* dst = c + std::size_t(j) * ldc;
         const double* col = src + std::size_t(j) * ld;
-        if (add) pack<Combine::Add>(rows, dst, col, dst);
-        else std::copy_n(col, rows, dst);
+        if (add) {
+            for (int i = 0; i < rows; ++i) dst[i] += col[i];
+        } else std::copy_n(col, rows, dst);
     }
 }
 
@@ -1200,26 +1093,12 @@ void dgemm_multi_io(int rows, int cols, int k, const Inputs& a, int lda,
         return;
     }
 
-    constexpr auto kernels = product_kernels(std::make_index_sequence<ProductCount>{});
-    alignas(64) double scratch[3 * tile_rows * tile_cols];
+    constexpr int tile = 128;
     for (int col = 0; col < cols;) {
-        const int n = std::min(tile_cols, cols - col);
-        auto qb = b;
-        for (auto& ptr : qb) ptr += std::size_t(col) * ldb;
+        const int n = std::min(tile, cols - col);
         for (int row = 0; row < rows;) {
-            const int m = std::min(tile_rows, rows - row);
-            auto qa = a;
-            auto qc = c;
-            for (auto& ptr : qa) ptr += row;
-            for (auto& ptr : qc) ptr += std::size_t(col) * ldc + row;
-            const auto blocks = workspace_products(qc, ldc, scratch, m, n);
-            for (std::size_t p = 0; p < kernels.size(); ++p)
-                kernels[p](m, n, k, qa, lda, qb, ldb, blocks[p]);
-            for (int j = 0; j < n; ++j) {
-                const auto src = std::size_t(j) * m, dst = std::size_t(j) * ldc;
-                merge_column(m, blocks[M1].data + src, blocks[M4].data + src, blocks[M5].data + src,
-                             qc[Q11] + dst, qc[Q12] + dst, qc[Q21] + dst, qc[Q22] + dst);
-            }
+            const int m = std::min(tile, rows - row);
+            leaf_tile<32, tile, tile>(m, n, k, a, lda, row, b, ldb, col, c, ldc);
             row += m;
         }
         col += n;
@@ -1228,36 +1107,27 @@ void dgemm_multi_io(int rows, int cols, int k, const Inputs& a, int lda,
 
 namespace {
 
-template <int Width, bool Add>
-inline void skinny_microkernel(int k, const float* a, const float* b, int ldb, float* c, int ldc) {
-    float* outputs[]{c};
-    update_16xn<Width, GemmMode::Accumulate>(k, _mm256_set1_ps(1.0f), a, 16, b, ldb,
-                                             Add ? 1.0f : 0.0f, outputs, ldc, 0);
-}
-
-template <int Width, bool Add>
-inline void skinny_microkernel(int k, const double* a, const double* b, int ldb, double* c, int ldc) {
-    microkernel<Width, false>(k, a, b, c, ldc, Add, ldb);
-}
-
 template <int Width, bool Add, typename T>
 void skinny_columns(int rows, int k, const T* packed, const T* b, int ldb, T* c, int ldc) {
     constexpr int mr = 64 / sizeof(T); // Two AVX vectors per output column.
     int i = 0;
-    for (; i <= rows - mr; i += mr)
-        skinny_microkernel<Width, Add>(k, packed + i * k, b, ldb, c + i, ldc);
+    for (; i <= rows - mr; i += mr) {
+        T* dst = c + i;
+        microkernel<Width>(k, packed + i * k, mr, b, ldb, dst, ldc, dst, ldc, Add);
+    }
     if (i < rows) {
+        const int live = rows - i;
         alignas(64) T edge[Width * mr];
         if constexpr (Add) {
             for (int j = 0; j < Width; ++j) {
-                T* dst = edge + j * mr;
-                std::copy_n(c + std::size_t(j) * ldc + i, rows - i, dst);
-                std::fill(dst + (rows - i), dst + mr, T{});
+                T* to = edge + j * mr;
+                std::copy_n(c + size_t(j) * ldc + i, live, to);
+                std::fill(to + live, to + mr, T{});
             }
         }
-        skinny_microkernel<Width, Add>(k, packed + i * k, b, ldb, edge, mr);
+        microkernel<Width>(k, packed + i * k, mr, b, ldb, edge, mr, edge, mr, Add);
         for (int j = 0; j < Width; ++j)
-            std::copy_n(edge + j * mr, rows - i, c + std::size_t(j) * ldc + i);
+            std::copy_n(edge + j * mr, live, c + size_t(j) * ldc + i);
     }
 }
 
