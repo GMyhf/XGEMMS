@@ -2,3 +2,4 @@
 /.winograd*/
 *.csv
 *.exe
+*.log

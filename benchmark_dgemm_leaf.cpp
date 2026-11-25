@@ -2,14 +2,24 @@
 #include "xgemms.hpp"
 
 #include <cwchar>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
-using Blas = void (*)(int, int, int, int, int, int, double, const double*, int, const double*, int,
-                      double, double*, int);
+template <typename T>
+using BlasFn = void (*)(int, int, int, int, int, int, T, const T*, int, const T*, int, T, T*, int);
+using Blas = BlasFn<double>;
 using Inputs = std::array<const double*, 4>;
 using Outputs = std::array<double*, 4>;
-using Leaf = decltype(&strassen_detail::dgemm_multi_io);
+template <typename T>
+using LeafFn = void (*)(int, int, int, const std::array<const T*, 4>&, int,
+                        const std::array<const T*, 4>&, int, const std::array<T*, 4>&, int);
+template <typename T>
+using ProductFn = void (*)(int, int, int, const T*, int, const T*, int, T*, int);
 using Scheduled = decltype(&dgemms<1>);
-struct Method { const char* name; Leaf leaf; Scheduled scheduled = nullptr; };
+template <typename T>
+struct TimedMethod { const char* name; LeafFn<T> leaf; ProductFn<T> scheduled = nullptr; };
+using Method = TimedMethod<double>;
 
 // Compensate both the product rounding and the dot-product summation. On MSVC
 // long double has the same precision as double.
@@ -21,11 +31,12 @@ struct Reference {
         hi = sum;
         magnitude += std::abs(p);
     }
-    double check(double actual, int epsilon_limit = 32) const {
+    template <typename T = double>
+    double check(T actual, int epsilon_limit = 32) const {
         const double error = std::abs((actual - hi) - lo);
         const double scaled = error / std::max(1.0, magnitude);
-        if (!(scaled <= epsilon_limit * std::numeric_limits<double>::epsilon()))
-            throw std::runtime_error("FP64 leaf reference check failed");
+        if (!(scaled <= epsilon_limit * std::numeric_limits<T>::epsilon()))
+            throw std::runtime_error("GEMM reference check failed");
         return scaled;
     }
 };
@@ -86,60 +97,116 @@ static void check_edges() {
     std::puts("# PASS independent quadrants, cancellation below FP32 precision, overwritten NaNs, zero K and untouched padding");
 }
 
-static void check_schedule(Shape shape, bool row_major, Scheduled multiply) {
+template <typename T>
+static void check_schedule(Shape shape, bool row_major, ProductFn<T> multiply) {
     const auto [m, n, k] = shape;
     const int lda = (row_major ? k : m) + 3, ldb = (row_major ? n : k) + 5, ldc = (row_major ? n : m) + 7;
     const auto offset = [row_major](int i, int j, int ld) {
         return row_major ? std::size_t(i) * ld + j : std::size_t(j) * ld + i;
     };
-    constexpr double guard = -987654321;
-    std::vector<double> a(std::size_t(lda) * (row_major ? m : k));
-    std::vector<double> b(std::size_t(ldb) * (row_major ? k : n));
-    std::vector<double> c(std::size_t(ldc) * (row_major ? m : n) + 2, guard);
+    constexpr T guard = -1234567;
+    std::vector<T> a(std::size_t(lda) * (row_major ? m : k));
+    std::vector<T> b(std::size_t(ldb) * (row_major ? k : n));
+    std::vector<T> c(std::size_t(ldc) * (row_major ? m : n) + 2, guard);
     for (int i = 0; i < m; ++i)
         for (int p = 0; p < k; ++p) a[offset(i, p, lda)] = (11 * i + 7 * p + i * p) % 23 - 11;
     for (int p = 0; p < k; ++p)
         for (int j = 0; j < n; ++j) b[offset(p, j, ldb)] = (p * j + 13 * p + 3 * j) % 19 - 9;
     for (int i = 0; i < m; ++i)
-        for (int j = 0; j < n; ++j) c[1 + offset(i, j, ldc)] = std::numeric_limits<double>::quiet_NaN();
+        for (int j = 0; j < n; ++j) c[1 + offset(i, j, ldc)] = std::numeric_limits<T>::quiet_NaN();
     multiply(m, n, k, k ? a.data() : nullptr, lda, k ? b.data() : nullptr, ldb, c.data() + 1, ldc);
     for (int i = 0; i < m; ++i)
         for (int j = 0; j < n; ++j) {
             double expected = 0;
             for (int p = 0; p < k; ++p) expected += a[offset(i, p, lda)] * b[offset(p, j, ldb)];
-            double& value = c[1 + offset(i, j, ldc)];
-            if (value != expected) throw std::runtime_error("DGEMM schedule exact-integer check failed");
+            T& value = c[1 + offset(i, j, ldc)];
+            if (value != expected) throw std::runtime_error("GEMM schedule exact-integer check failed");
             value = guard;
         }
-    if (!std::all_of(c.begin(), c.end(), [](double x) { return x == guard; }))
-        throw std::runtime_error("DGEMM schedule modified padding");
+    if (!std::all_of(c.begin(), c.end(), [](T x) { return x == guard; }))
+        throw std::runtime_error("GEMM schedule modified padding");
+}
+
+// All tuned depths share one caller-owned workspace, just as they share the input matrices.
+static dgemms_workspace& benchmark_workspace() {
+    static dgemms_workspace workspace;
+    return workspace;
+}
+
+template <int D>
+static void reused_dgemms(int m, int n, int k, const double* a, int lda, const double* b, int ldb,
+                          double* c, int ldc) {
+    benchmark_workspace().multiply<D>(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 static void check_schedules() {
     for (Shape shape : {Shape{0,7,5}, {3,0,4}, {7,9,0}, {1,13,517}, {57,1,37},
                         {65,67,63}, {99,89,97}, {289,293,287}}) {
-        check_schedule(shape, false, dgemms<5>);
-        check_schedule(shape, true, dgemms_row_major<5>);
+        check_schedule<double>(shape, false, dgemms<5>);
+        check_schedule<double>(shape, true, dgemms_row_major<5>);
+        check_schedule<double>(shape, false, reused_dgemms<4>);
+        check_schedule<double>(shape, true, [](int m, int n, int k, const double* a, int lda,
+                                               const double* b, int ldb, double* c, int ldc) {
+            benchmark_workspace().multiply_row_major<3>(m, n, k, a, lda, b, ldb, c, ldc);
+        });
     }
-    check_schedule({257,131,32}, false, dgemms<>);
-    std::puts("# PASS public DGEMM in both layouts, independent padded strides, odd M/N/K, K-fringe accumulation and empty products");
+    // Partial microtiles on both axes, a short final K panel and a padded C stride.
+    for (Shape shape : {Shape{257,131,31}, {1031,137,64}, {301,199,19}, {133,257,17}}) {
+        check_schedule<float>(shape, false, sgemms<>);
+        check_schedule<float>(shape, true, sgemms_row_major<>);
+        check_schedule<double>(shape, false, dgemms<>);
+        check_schedule<double>(shape, true, dgemms_row_major<>);
+    }
+    for (Shape shape : {Shape{127,11,256}, {129,11,255}}) {
+        check_schedule<float>(shape, false, strassen_detail::skinny_product);
+        check_schedule<double>(shape, false, strassen_detail::skinny_product);
+    }
+    check_schedule<float>({259,265,271}, false, sgemms<3, xgemms_schedule::task_graph>);
+    check_schedule<float>({259,265,271}, true, sgemms_row_major<3, xgemms_schedule::task_graph>);
+    // Unequal packed panel widths, a partial final K panel, and offset output.
+    constexpr auto packed = xgemms_schedule::packed_tiles;
+    for (Shape shape : {Shape{385,273,579}, {121,131,19}, {9,13,0}}) {
+        check_schedule<float>(shape, false, sgemms<2, packed>);
+        check_schedule<float>(shape, true, sgemms_row_major<2, packed>);
+        check_schedule<double>(shape, false, dgemms<2, packed>);
+        check_schedule<double>(shape, true, dgemms_row_major<2, packed>);
+    }
+    constexpr auto graph = xgemms_schedule::task_graph;
+    constexpr auto classical = xgemms_schedule::classical;
+    // Cross each side of a padded row tile, odd columns and the final K panel.
+    for (Shape shape : {Shape{255,263,275}, {257,261,273}, {289,263,257}, {321,131,513}, {65,3,15}}) {
+        check_schedule<float>(shape, false, sgemms<1, graph>);
+        check_schedule<float>(shape, true, sgemms_row_major<1, graph>);
+        check_schedule<double>(shape, false, dgemms<1, graph>);
+        check_schedule<double>(shape, true, dgemms_row_major<1, graph>);
+        check_schedule<float>(shape, false, sgemms<0, classical>);
+        check_schedule<double>(shape, true, dgemms_row_major<0, classical>);
+    }
+    std::puts("# PASS public FP32/FP64 in both layouts, independent padded strides, odd M/N/K, K-fringe accumulation and empty products");
 }
 
-static void measure(Shape shape, int ld, const std::vector<Method>& methods, Blas blas, int batches, bool whole = false) {
+template <typename T>
+static void measure(Shape shape, int ld, const std::vector<TimedMethod<T>>& methods, BlasFn<T> blas, int batches,
+                    bool whole = false, bool report_p90 = false, int offset = 0) {
     const int M = whole ? shape.m : 2 * shape.m, N = whole ? shape.n : 2 * shape.n, K = whole ? shape.k : 2 * shape.k;
     const int m = M / 2, n = N / 2, k = K / 2;
     const int lda = ld ? ld : M, ldb = ld ? ld : K, ldc = ld ? ld : M;
     if (lda < M || ldb < K || ldc < M) throw std::invalid_argument("Stride too small for parent matrices");
-    auto a = allocate_matrix<double>(lda, K), b = allocate_matrix<double>(ldb, N), c = allocate_matrix<double>(ldc, N);
+    auto a_storage = allocate_matrix<T>(lda, K + (offset != 0));
+    auto b_storage = allocate_matrix<T>(ldb, N + (offset != 0));
+    auto c_storage = allocate_matrix<T>(ldc, N + (offset != 0));
+    T* a = a_storage.get() + offset;
+    T* b = b_storage.get() + offset;
+    T* c = c_storage.get() + offset;
     std::mt19937 rng(12345);
     std::uniform_real_distribution<double> random(-1, 1);
     for (int p = 0; p < K; ++p)
-        for (int i = 0; i < M; ++i) a.get()[i + std::size_t(p) * lda] = random(rng);
+        for (int i = 0; i < M; ++i) a[i + std::size_t(p) * lda] = random(rng);
     for (int j = 0; j < N; ++j)
-        for (int p = 0; p < K; ++p) b.get()[p + std::size_t(j) * ldb] = random(rng);
+        for (int p = 0; p < K; ++p) b[p + std::size_t(j) * ldb] = random(rng);
     using strassen_detail::quadrants;
-    const auto qa = quadrants<const double>(a.get(), m, k, lda), qb = quadrants<const double>(b.get(), k, n, ldb);
-    const auto qc = quadrants(c.get(), m, n, ldc);
+    const auto qa = quadrants<const T>(a, m, k, lda), qb = quadrants<const T>(b, k, n, ldb);
+    const auto qc = quadrants(c, m, n, ldc);
     struct Point { int i, j; Reference ref{}; };
     std::vector<Point> refs;
     for (int i : {0, (std::max)(0, m - 1), m, M - 1})
@@ -147,14 +214,14 @@ static void measure(Shape shape, int ld, const std::vector<Method>& methods, Bla
     while (refs.size() < 256) refs.push_back({static_cast<int>(rng() % M), static_cast<int>(rng() % N)});
     for (auto& point : refs)
         for (int p = 0; p < K; ++p)
-            point.ref.add(a.get()[point.i + std::size_t(p) * lda], b.get()[p + std::size_t(point.j) * ldb]);
+            point.ref.add(a[point.i + std::size_t(p) * lda], b[p + std::size_t(point.j) * ldb]);
 
-    const auto time = [&](Method method, int repeats) {
+    const auto time = [&](TimedMethod<T> method, int repeats) {
         const auto start = Clock::now();
         for (int i = 0; i < repeats; ++i) {
             if (method.leaf) method.leaf(m, n, k, qa, lda, qb, ldb, qc, ldc);
-            else if (method.scheduled) method.scheduled(M, N, K, a.get(), lda, b.get(), ldb, c.get(), ldc);
-            else blas(102, 111, 111, M, N, K, 1, a.get(), lda, b.get(), ldb, 0, c.get(), ldc);
+            else if (method.scheduled) method.scheduled(M, N, K, a, lda, b, ldb, c, ldc);
+            else blas(102, 111, 111, M, N, K, 1, a, lda, b, ldb, 0, c, ldc);
         }
         return std::chrono::duration<double, std::milli>(Clock::now() - start).count() / repeats;
     };
@@ -164,7 +231,7 @@ static void measure(Shape shape, int ld, const std::vector<Method>& methods, Bla
     int repeats = 1;
     if (batches == 1) {
         // Exclude first-touch allocation of C from single-shot large sweeps.
-        for (int j = 0; j < N; ++j) std::fill_n(c.get() + std::size_t(j) * ldc, M, 0.0);
+        for (int j = 0; j < N; ++j) std::fill_n(c + std::size_t(j) * ldc, M, 0.0);
     } else {
         double fastest = std::numeric_limits<double>::max();
         for (std::size_t i = 0; i < count; ++i) fastest = std::min(fastest, time(methods[i], 1));
@@ -174,17 +241,19 @@ static void measure(Shape shape, int ld, const std::vector<Method>& methods, Bla
         for (std::size_t slot = 0; slot < count; ++slot) {
             const auto id = (slot + round) % count;
             for (const auto& p : refs)
-                c.get()[p.i + std::size_t(p.j) * ldc] = std::numeric_limits<double>::quiet_NaN();
+                c[p.i + std::size_t(p.j) * ldc] = std::numeric_limits<T>::quiet_NaN();
             times[id].push_back(time(methods[id], repeats));
             for (const auto& p : refs)
-                errors[id] = std::max(errors[id], p.ref.check(c.get()[p.i + std::size_t(p.j) * ldc], methods[id].scheduled ? 512 : 32));
+                errors[id] = std::max(errors[id], p.ref.check(c[p.i + std::size_t(p.j) * ldc], methods[id].scheduled ? 512 : 32));
         }
     for (std::size_t i = 0; i < count; ++i) {
         auto& t = times[i];
         std::sort(t.begin(), t.end());
-        std::printf("%d,%d,%d,%d,%d,%d,%s,%d,%d,%.6f,%.6f,%.6f,%.3g\n",
+        std::printf("%d,%d,%d,%d,%d,%d,%s,%d,%d,%.6f,%.6f,%.6f,%.3g",
                     shape.m, shape.n, shape.k, lda, ldb, ldc, methods[i].name, batches, repeats,
-                    t[batches / 2], t.front(), t.back(), errors[i]);
+                    (t[(batches - 1) / 2] + t[batches / 2]) * 0.5, t.front(), t.back(), errors[i]);
+        if (report_p90) std::printf(",%.6f", t[t.size() - 1 - t.size() / 10]);
+        std::putchar('\n');
     }
     std::fflush(stdout);
 }
@@ -208,19 +277,112 @@ static int argument(const wchar_t* text, bool stride = false) {
     return static_cast<int>(value);
 }
 
+template <int D, typename T>
+static void add_tuning_methods(std::vector<TimedMethod<T>>& methods, Shape shape, int threads, int requested) {
+    if (requested >= 0 && requested != D) return;
+    static constexpr const char* caps[] = {"cap1","cap2","cap3","cap4","cap5","cap6"};
+    static constexpr const char* packed[] = {"packed1","packed2","packed3","packed4","packed5","packed6"};
+    static constexpr const char* graphs[] = {"graph1","graph2","graph3","graph4","graph5","graph6"};
+    constexpr bool single = std::is_same_v<T, float>;
+    if constexpr (single) methods.push_back({caps[D-1], nullptr, sgemms<D>});
+    else {
+        static constexpr const char* reused[] = {"reuse1","reuse2","reuse3","reuse4","reuse5","reuse6"};
+        methods.push_back({caps[D-1], nullptr, dgemms<D>});
+        methods.push_back({reused[D-1], nullptr, reused_dgemms<D>});
+    }
+    if (strassen_detail::fits_packed_tile<T>(D, shape.m, shape.n, shape.k)) {
+        constexpr auto policy = xgemms_schedule::packed_tiles;
+        if constexpr (single) methods.push_back({packed[D-1], nullptr, sgemms<D, policy>});
+        else methods.push_back({packed[D-1], nullptr, dgemms<D, policy>});
+    }
+    if constexpr (D == 1) {
+        if (shape.m >= (single ? 33 : 2) && shape.n >= (single ? 4 : 2) && shape.k >= (single ? 16 : 2)) {
+            if constexpr (single) methods.push_back({graphs[0], nullptr, sgemms<1, xgemms_schedule::task_graph>});
+            else methods.push_back({graphs[0], nullptr, dgemms<1, xgemms_schedule::task_graph>});
+        }
+    }
+    if constexpr (single && D >= 2) {
+        if (threads > 1 && std::min({shape.m, shape.n, shape.k}) >= (32 << D) &&
+            strassen_detail::workers_for(double(shape.m) * shape.n * shape.k) > 1)
+            methods.push_back({graphs[D-1], nullptr, sgemms<D, xgemms_schedule::task_graph>});
+    }
+}
+
+template <typename T>
+static void measure_stability(int argc, wchar_t** argv, HMODULE dll, ProductFn<T> product, const char* symbol, bool tune) {
+    const auto blas = reinterpret_cast<BlasFn<T>>(GetProcAddress(dll, symbol));
+    if (!blas) throw std::runtime_error("Cannot resolve OpenBLAS GEMM");
+    const Shape shape{argument(argv[3]), argument(argv[4]), argument(argv[5])};
+    const int rounds = argc > 6 ? argument(argv[6]) : 11;
+    const int ld = argc > 7 ? argument(argv[7], true) : 0;
+    const int offset = argc > 8 ? argument(argv[8], true) : 0;
+    if (offset > 1) throw std::invalid_argument("offset is 0 or 1 element");
+    std::vector<TimedMethod<T>> methods{{"openblas", nullptr}};
+    if (tune) {
+        const int threads = argc >= 10 ? argument(argv[9]) : 1;
+        const int depth = argc == 11 ? argument(argv[10], true) : -1;
+        if (depth > 6) throw std::invalid_argument("Depth must be in [0,6]");
+        if (depth <= 0) {
+            if constexpr (std::is_same_v<T,float>)
+                methods.push_back({"classical", nullptr, sgemms<0, xgemms_schedule::classical>});
+            else
+                methods.push_back({"classical", nullptr, dgemms<0, xgemms_schedule::classical>});
+        }
+        add_tuning_methods<1>(methods, shape, threads, depth);
+        add_tuning_methods<2>(methods, shape, threads, depth);
+        add_tuning_methods<3>(methods, shape, threads, depth);
+        add_tuning_methods<4>(methods, shape, threads, depth);
+        add_tuning_methods<5>(methods, shape, threads, depth);
+        add_tuning_methods<6>(methods, shape, threads, depth);
+    } else {
+        methods.push_back({"auto", nullptr, product});
+    }
+    std::puts("m,n,k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error,p90_ms");
+    measure(shape, ld, methods, blas, rounds, true, true, offset);
+}
+
+template <int Depth>
+static void tile_product(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+    const int workers = strassen_detail::workers_for(double(m) * n * k);
+    if (workers > 1 && strassen_detail::multiply_parallel(m, n, k, a, lda, b, ldb, c, ldc, Depth, workers,
+                                                          strassen_detail::multiply_tile<Depth, false>)) return;
+    strassen_detail::multiply_tile<Depth>(m, n, k, a, lda, b, ldb, c, ldc);
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
         const bool sweep = argc >= 3 && std::wcscmp(argv[2], L"--schedule") == 0;
         const bool scheduled = sweep || (argc >= 3 && std::wcscmp(argv[2], L"--auto") == 0);
-        if (scheduled ? (argc != 3 && argc != 6 && argc != 7) : (argc != 2 && argc != 5 && argc != 6))
-            throw std::invalid_argument("Usage: benchmark_dgemm_leaf DLL [quadrant_M N K [ld]] or DLL --schedule|--auto [M N K [rounds]] or --check");
+        const bool tune_s = argc >= 3 && std::wcscmp(argv[2], L"--tune-s") == 0;
+        const bool tune = tune_s || (argc >= 3 && std::wcscmp(argv[2], L"--tune-d") == 0);
+        const bool single = tune_s || (argc >= 3 && std::wcscmp(argv[2], L"--stable-s") == 0);
+        const bool graph = argc >= 3 && std::wcscmp(argv[2], L"--graph-s") == 0;
+        const bool stable = tune || single || graph || (argc >= 3 && std::wcscmp(argv[2], L"--stable-d") == 0);
+        if ((stable && (argc < 6 || argc > (tune ? 11 : 10))) || (scheduled && argc != 3 && argc != 6 && argc != 7) ||
+            (!stable && !scheduled && argc != 2 && argc != 5 && argc != 6))
+            throw std::invalid_argument("Usage: benchmark_dgemm_leaf DLL [quadrant_M N K [ld]] or DLL --schedule|--auto [M N K [rounds]] or DLL --stable-s|--stable-d|--graph-s|--tune-s|--tune-d M N K [rounds [ld [offset [threads [tuning_depth]]]]] or --check");
         check_edges();
         if (argc == 2 && std::wcscmp(argv[1], L"--check") == 0) {
             check_schedules();
             return 0;
         }
-        pin_to_fastest_core();
-        SetEnvironmentVariableW(L"OPENBLAS_NUM_THREADS", L"1");
+        const int threads = stable && argc >= 10 ? argument(argv[9]) : 1;
+        const auto mask = fastest_core_mask(threads);
+        if (!SetProcessAffinityMask(GetCurrentProcess(), mask)) throw std::runtime_error("Cannot set benchmark affinity");
+#ifdef _OPENMP
+        omp_set_dynamic(0);
+        omp_set_num_threads(threads);
+        int actual = 0;
+#pragma omp parallel
+        {
+#pragma omp single
+            actual = omp_get_num_threads();
+        }
+        if (actual != threads) throw std::runtime_error("OpenMP team size differs from request");
+#else
+        if (threads != 1) throw std::invalid_argument("Multiple workers require an OpenMP build");
+#endif
+        SetEnvironmentVariableW(L"OPENBLAS_NUM_THREADS", argc >= 10 ? argv[9] : L"1");
         const auto dll = LoadLibraryW(argv[1]);
         if (!dll) throw std::runtime_error("Cannot load OpenBLAS DLL");
         const auto set = reinterpret_cast<void (*)(int)>(GetProcAddress(dll, "scipy_openblas_set_num_threads"));
@@ -228,9 +390,39 @@ int wmain(int argc, wchar_t** argv) {
         const auto config = reinterpret_cast<const char* (*)()>(GetProcAddress(dll, "scipy_openblas_get_config"));
         const auto blas = reinterpret_cast<Blas>(GetProcAddress(dll, "scipy_cblas_dgemm"));
         if (!set || !get || !blas) throw std::runtime_error("Expected SciPy LP64 DGEMM symbols");
-        set(1);
-        if (get() != 1) throw std::runtime_error("OpenBLAS must use one thread");
-        std::printf("# threads=%d %s\n", get(), config ? config() : "OpenBLAS");
+        set(threads);
+        if (get() != threads) throw std::runtime_error("OpenBLAS team size differs from request");
+        std::printf("# threads=%d affinity=0x%llx %s\n", get(), static_cast<unsigned long long>(mask), config ? config() : "OpenBLAS");
+        if (graph) {
+            const Shape shape{argument(argv[3]), argument(argv[4]), argument(argv[5])};
+            const auto sblas = reinterpret_cast<BlasFn<float>>(GetProcAddress(dll, "scipy_cblas_sgemm"));
+            if (!sblas) throw std::runtime_error("Cannot resolve OpenBLAS SGEMM");
+            std::vector<TimedMethod<float>> methods{{"openblas", nullptr}, {"auto", nullptr, sgemms<>},
+                                                    {"tiles5", nullptr, tile_product<5>}, {"tiles6", nullptr, tile_product<6>}};
+            if (shape.m >= 33 && shape.n >= 4 && shape.k >= 16)
+                methods.push_back({"graph1", nullptr, sgemms<1, xgemms_schedule::task_graph>});
+            if (threads > 1) {
+                constexpr auto policy = xgemms_schedule::task_graph;
+                methods.push_back({"graph2", nullptr, sgemms<2, policy>});
+                methods.push_back({"graph3", nullptr, sgemms<3, policy>});
+                methods.push_back({"graph4", nullptr, sgemms<4, policy>});
+                methods.push_back({"graph5", nullptr, sgemms<5, policy>});
+                methods.push_back({"graph6", nullptr, sgemms<6, policy>});
+            }
+            const int offset = argc > 8 ? argument(argv[8], true) : 0;
+            if (offset > 1) throw std::invalid_argument("offset is 0 or 1 element");
+            std::puts("m,n,k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error,p90_ms");
+            measure(shape, argc > 7 ? argument(argv[7], true) : 0, methods, sblas,
+                    argc > 6 ? argument(argv[6]) : 5, true, true, offset);
+            FreeLibrary(dll);
+            return 0;
+        }
+        if (stable) {
+            if (single) measure_stability<float>(argc, argv, dll, sgemms<>, "scipy_cblas_sgemm", tune);
+            else measure_stability<double>(argc, argv, dll, dgemms<>, "scipy_cblas_dgemm", tune);
+            FreeLibrary(dll);
+            return 0;
+        }
         const std::vector<Method> methods{{"openblas", nullptr}, {"leaf", strassen_detail::dgemm_multi_io}};
         if (scheduled) {
             std::puts("m,n,k,lda,ldb,ldc,method,batches,repeats,median_ms,min_ms,max_ms,max_scaled_error");

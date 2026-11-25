@@ -9,9 +9,10 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 // sgemms (FP32) and dgemms (FP64) compute C = A*B with Strassen.
-// Compile xgemms.cpp with C++17, AVX2 and FMA. Optional OpenMP enables FP32 CPU teams.
+// Compile xgemms.cpp with C++17, AVX2 and FMA. Optional OpenMP enables CPU teams.
 // Column-major SGEMM computes C = alpha*A*B + beta*C with transa = transb = 'N'.
 void sgemm(char transa, char transb, int m, int n, int k, float alpha, float* A, int lda, float* B, int ldb,
            float beta, float* C, int ldc);
@@ -79,7 +80,10 @@ void merge_products(int rows, int begin_col, int end_col, const ProductBlocks& p
 
 // Copy operands refer directly to their input block.
 void combine(int rows, int cols, const std::array<const float*, 4>& source, int ld,
-             Operand operand, float* dst);
+             Operand operand, float* dst, int dst_ld);
+inline void combine(int rows, int cols, const std::array<const float*, 4>& source, int ld, Operand op, float* dst) {
+    combine(rows, cols, source, ld, op, dst, rows);
+}
 
 using InputQuadrants = std::array<const float*, 4>;
 
@@ -87,6 +91,18 @@ using InputQuadrants = std::array<const float*, 4>;
 // cols divisible by 2 and k divisible by 8. The scheduler supplies these sizes.
 void sgemm_multi_io(int rows, int cols, int k, const InputQuadrants& a, int lda,
                     const InputQuadrants& b, int ldb, const std::array<float*, 4>& c, int ldc);
+
+inline constexpr int skinny_max_k = 256;
+template <typename T>
+inline bool use_skinny_product(int m, int n, int k) {
+    // Amortize packing A across columns and keep the entire reduction in registers.
+    constexpr int short_k = std::is_same_v<T, float> ? 64 : 32;
+    return k >= 8 && k <= skinny_max_k && m >= 128 && n >= 96 &&
+           (std::min)(m, n) >= 12 * (k - short_k);
+}
+// Direct products accept positive K and block long reductions into bounded panels.
+void skinny_product(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc);
+void skinny_product(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc);
 
 // Single FP64 leaf, linked from xgemms.cpp (C++17, AVX2, FMA). Quadrant order
 // is 11, 12, 21, 22. Each A is rows x k, B is k x cols and C is rows x cols,
@@ -111,7 +127,11 @@ struct DoubleProductBlock { double* data; int ld; };
 inline auto workspace_products(const std::array<double*, 4>& c, int ldc, double* workspace, int rows, int cols) {
     return workspace_products<DoubleProductBlock>(c, ldc, workspace, rows, cols);
 }
-void combine(int rows, int cols, const std::array<const double*, 4>& source, int ld, Operand operand, double* dst);
+void combine(int rows, int cols, const std::array<const double*, 4>& source, int ld, Operand operand,
+             double* dst, int dst_ld);
+inline void combine(int rows, int cols, const std::array<const double*, 4>& source, int ld, Operand op, double* dst) {
+    combine(rows, cols, source, ld, op, dst, rows);
+}
 void merge_products(int rows, int begin_col, int end_col, const std::array<DoubleProductBlock, ProductCount>& products,
                     const std::array<double*, 4>& c, int ldc);
 void gemm(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc, bool accumulate);
@@ -121,6 +141,16 @@ inline void leaf(int m, int n, int k, const double* a, int lda, const double* b,
     const int mh = m / 2, nh = n / 2, kh = k / 2;
     dgemm_multi_io(mh, nh, kh, quadrants(a, mh, kh, lda), lda, quadrants(b, kh, nh, ldb), ldb,
                    quadrants(c, mh, nh, ldc), ldc);
+}
+
+template <typename T>
+constexpr int sum_stride(int rows) {
+    // A 4 KiB column stride repeatedly hits the same L1 sets. Skew by one cache line.
+    if constexpr (std::is_same_v<T, double>) {
+        // Keep the pitch monotone so the largest panel also bounds the scratch for its tail.
+        if (rows >= 512 && rows % 512 < 8) return rows + (8 - rows % 512);
+    }
+    return rows;
 }
 
 template <int Depth, typename T = float>
@@ -134,8 +164,9 @@ void recurse(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
         const auto qb = quadrants(b, kh, nh, ldb);
         const auto qc = quadrants(c, mh, nh, ldc);
         T* sum_a = workspace;
-        T* sum_b = sum_a + static_cast<std::size_t>(mh) * kh;
-        T* product_workspace = sum_b + static_cast<std::size_t>(kh) * nh;
+        const int sum_lda = sum_stride<T>(mh), sum_ldb = sum_stride<T>(kh);
+        T* sum_b = sum_a + static_cast<std::size_t>(sum_lda) * kh;
+        T* product_workspace = sum_b + static_cast<std::size_t>(sum_ldb) * nh;
         const auto products = workspace_products(qc, ldc, product_workspace, mh, nh);
         T* child_workspace = product_workspace + 3 * static_cast<std::size_t>(mh) * nh;
 
@@ -145,14 +176,14 @@ void recurse(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
             const T* rhs = qb[right.first];
             int left_stride = lda, right_stride = ldb;
             if (left.operation != Combine::Copy) {
-                combine(mh, kh, qa, lda, left, sum_a);
+                combine(mh, kh, qa, lda, left, sum_a, sum_lda);
                 lhs = sum_a;
-                left_stride = mh;
+                left_stride = sum_lda;
             }
             if (right.operation != Combine::Copy) {
-                combine(kh, nh, qb, ldb, right, sum_b);
+                combine(kh, nh, qb, ldb, right, sum_b, sum_ldb);
                 rhs = sum_b;
-                right_stride = kh;
+                right_stride = sum_ldb;
             }
             const auto [product, product_ld] = products[i];
             recurse<Depth - 1>(mh, nh, kh, lhs, left_stride, rhs, right_stride,
@@ -162,13 +193,15 @@ void recurse(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
     }
 }
 
+// Untyped callers get enough space for either precision.
+template <typename T = double>
 inline std::size_t workspace_elements(int m, int n, int k, int depth) {
     std::size_t elements = 0;
     for (int level = 1; level < depth; ++level) {
         m /= 2;
         n /= 2;
         k /= 2;
-        elements += static_cast<std::size_t>(m) * k + static_cast<std::size_t>(k) * n
+        elements += static_cast<std::size_t>(sum_stride<T>(m)) * k + static_cast<std::size_t>(sum_stride<T>(k)) * n
                   + 3 * static_cast<std::size_t>(m) * n;
     }
     return elements;
@@ -186,7 +219,9 @@ struct ShapePlan {
     int panel = 0;
 };
 
-using AlignedKernel = void (*)(int, int, int, const float*, int, const float*, int, float*, int, float*);
+template <typename T>
+using RecursionKernel = void (*)(int, int, int, const T*, int, const T*, int, T*, int, T*);
+using AlignedKernel = RecursionKernel<float>;
 
 template <typename T = float, typename Visit>
 void visit_blocks(Block block, const Visit& visit) {
@@ -288,21 +323,22 @@ inline ShapePlan choose_shape_plan(int m, int n, int k, int max_depth) {
     return best;
 }
 
-inline void pack_padded(int rows, int cols, const float* src, int ld, int padded_rows, int padded_cols,
-                        float* dst) {
+template <typename T>
+inline void pack_padded(int rows, int cols, const T* src, int ld, int padded_rows, int padded_cols,
+                        T* dst) {
     for (int col = 0; col < cols; ++col) {
-        float* out = dst + static_cast<std::size_t>(col) * padded_rows;
+        T* out = dst + static_cast<std::size_t>(col) * padded_rows;
         std::copy_n(src + static_cast<std::size_t>(col) * ld, rows, out);
-        std::fill(out + rows, out + padded_rows, 0.0f);
+        std::fill(out + rows, out + padded_rows, T(0));
     }
     std::fill(dst + static_cast<std::size_t>(cols) * padded_rows,
-              dst + static_cast<std::size_t>(padded_cols) * padded_rows, 0.0f);
+              dst + static_cast<std::size_t>(padded_cols) * padded_rows, T(0));
 }
 
 inline void multiply_padded(ShapePlan plan, int m, int n, int k, const float* a, int lda,
                             const float* b, int ldb, float* c, int ldc, AlignedKernel kernel) {
     const int mp = plan.m, np = plan.n, kp = plan.k;
-    const auto work = workspace_elements(mp, np, kp, plan.depth);
+    const auto work = workspace_elements<float>(mp, np, kp, plan.depth);
     std::unique_ptr<float[]> ap(new float[static_cast<std::size_t>(mp) * kp]);
     std::unique_ptr<float[]> bp(new float[static_cast<std::size_t>(kp) * np]);
     std::unique_ptr<float[]> cp(new float[static_cast<std::size_t>(mp) * np]);
@@ -337,7 +373,7 @@ inline void multiply_panels(ShapePlan plan, const float* a, int lda, const float
     auto ap = scratch(m0 % row_step || k0 % inner_step, max_rows, max_inner);
     auto bp = scratch(k0 % inner_step || n0 % col_step, max_inner, max_cols);
     auto cp = scratch(k0 > panel || m0 % row_step || n0 % col_step, max_rows, max_cols);
-    std::unique_ptr<float[]> workspace(new float[workspace_elements(max_rows, max_cols, max_inner, depth)]);
+    std::unique_ptr<float[]> workspace(new float[workspace_elements<float>(max_rows, max_cols, max_inner, depth)]);
 
     constexpr int min_panel_side = 128;
     for (int col = 0; col < n0;) {
@@ -386,16 +422,49 @@ constexpr auto aligned_kernels(std::index_sequence<Index...>) {
     return std::array{&recurse<Index + 1, T>...};
 }
 
+// Uninitialized scratch for overwrite-only kernels. Keep the old allocation if growth fails.
+template <typename T>
+class ScratchBuffer {
+    std::unique_ptr<T[]> data_;
+    std::size_t capacity_ = 0;
+
+public:
+    T* get(std::size_t count) {
+        if (count && (count > capacity_ || !data_)) {
+            data_.reset(new T[count]);
+            capacity_ = count;
+        }
+        return data_.get();
+    }
+};
+
+template <typename T>
+struct BlockScratch {
+    ScratchBuffer<T> recursion, product;
+};
+
+struct DoubleScratch {
+    ScratchBuffer<double> partial;
+    std::vector<BlockScratch<double>> tiles;
+
+    void reserve_tiles(int workers) {
+        if (tiles.size() < std::size_t(workers)) tiles.resize(workers);
+    }
+};
+
 template <typename T, typename Kernels>
-void multiply_blocks(Block full, const T* a, int lda, const T* b, int ldb, T* c, int ldc, const Kernels& kernels) {
+void multiply_blocks(Block full, const T* a, int lda, const T* b, int ldb, T* c, int ldc, const Kernels& kernels,
+                     BlockScratch<T>* retained = nullptr) {
     std::size_t workspace_size = 0, product_size = 0;
     visit_blocks<T>(full, [&](const Block& block) {
-        workspace_size = (std::max)(workspace_size, workspace_elements(block.m, block.n, block.k, block.depth));
+        workspace_size = (std::max)(workspace_size, workspace_elements<T>(block.m, block.n, block.k, block.depth));
         if (block.depth > 0 && block.accumulate)
             product_size = (std::max)(product_size, static_cast<std::size_t>(block.m) * block.n);
     });
-    std::unique_ptr<T[]> workspace(workspace_size ? new T[workspace_size] : nullptr);
-    std::unique_ptr<T[]> product(product_size ? new T[product_size] : nullptr);
+    BlockScratch<T> local;
+    auto& scratch = retained ? *retained : local;
+    T* workspace = scratch.recursion.get(workspace_size);
+    T* product = scratch.product.get(product_size);
 
     visit_blocks<T>(full, [&](const Block& block) {
         const auto [row, col, inner, rows, cols, width, depth, accumulate] = block;
@@ -408,9 +477,9 @@ void multiply_blocks(Block full, const T* a, int lda, const T* b, int ldb, T* c,
         }
 
         // Strassen uses its output quadrants as scratch, so preserve C for K updates.
-        T* output = accumulate ? product.get() : dst;
+        T* output = accumulate ? product : dst;
         const int output_stride = accumulate ? rows : ldc;
-        kernels[depth - 1](rows, cols, width, lhs, lda, rhs, ldb, output, output_stride, workspace.get());
+        kernels[depth - 1](rows, cols, width, lhs, lda, rhs, ldb, output, output_stride, workspace);
         if (accumulate)
             store_product(rows, cols, output, rows, dst, ldc, true);
     });
@@ -450,7 +519,7 @@ void multiply_tile(int m, int n, int k, const float* a, int lda, const float* b,
     }
     std::unique_ptr<float[]> workspace;
     if (depth > 1)
-        workspace.reset(new float[workspace_elements(m, n, k, depth)]);
+        workspace.reset(new float[workspace_elements<float>(m, n, k, depth)]);
     if constexpr (FixedDepth) {
         recurse<Depth>(m, n, k, a, lda, b, ldb, c, ldc, workspace.get());
     } else {
@@ -460,14 +529,45 @@ void multiply_tile(int m, int n, int k, const float* a, int lda, const float* b,
 }
 
 // Keep OpenMP in the backend so callers can compile this header without OpenMP.
-using TileKernel = void (*)(int, int, int, const float*, int, const float*, int, float*, int, int);
+template <typename T>
+bool multiply_fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
+                          T* c, int ldc, int workers);
+bool multiply_task_graph(int depth, int n, const float* a, int lda, const float* b, int ldb,
+                         float* c, int ldc, int workers);
+template <typename T>
+constexpr bool fits_packed_tile(int depth, int m, int n, int k) {
+    constexpr bool fp32 = std::is_same_v<T, float>;
+    return m >= ((fp32 ? 32 : 8) << depth) && n >= ((fp32 ? 2 : 1) << depth) &&
+           k >= ((fp32 ? 8 : 1) << depth);
+}
+
+template <typename T>
+bool multiply_packed_tiles(int depth, int m, int n, int k, const T* a, int lda,
+                           const T* b, int ldb, T* c, int ldc, int workers, RecursionKernel<T> kernel);
 int workers_for(double work);
+int current_worker();
 inline constexpr int min_parallel_work = 2 << 20;
 void run_jobs(int jobs, int workers, void (*job)(int, void*), void* context);
 
 template <typename Job>
 inline void for_jobs(int jobs, int workers, Job job) {
     run_jobs(jobs, workers, [](int i, void* state) { (*static_cast<Job*>(state))(i); }, &job);
+}
+
+template <typename T>
+inline void skinny_tiles(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
+                         T* c, int ldc, int workers) {
+    if (workers <= 1) {
+        skinny_product(m, n, k, a, lda, b, ldb, c, ldc);
+        return;
+    }
+    const int jobs = (std::min)(workers, n);
+    for_jobs(jobs, jobs, [&](int i) {
+        const int col = static_cast<int>(static_cast<long long>(n) * i / jobs);
+        const int end = static_cast<int>(static_cast<long long>(n) * (i + 1) / jobs);
+        skinny_product(m, end - col, k, a, lda, b + std::size_t(col) * ldb, ldb,
+                       c + std::size_t(col) * ldc, ldc);
+    });
 }
 
 // Leave aligned interiors intact when distributing an odd extent among workers.
@@ -479,8 +579,9 @@ inline int tile_boundary(int part, int parts, int extent) {
     return static_cast<int>((target + grain / 2) / grain * grain);
 }
 
-inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
-                              float* c, int ldc, int depth, int workers, TileKernel kernel) {
+template <typename T, typename Kernel>
+inline bool multiply_parallel(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
+                              T* c, int ldc, int depth, int workers, Kernel kernel, ScratchBuffer<T>* retained_partial = nullptr) {
     // Splitting K buys compact subproblems on large cubes. At most one extra
     // output matrix is needed. Skinny K is shared by all independent C tiles.
     const bool long_k = k >= 1024 && k / 2 >= (std::max)(m, n);
@@ -521,9 +622,8 @@ inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, cons
         const int row = tile_boundary(ri, rp, m), col = tile_boundary(ci, cp, n);
         return Tile{row, col, tile_boundary(ri + 1, rp, m) - row, tile_boundary(ci + 1, cp, n) - col};
     };
-    std::unique_ptr<float[]> partial;
-    if (kp == 2)
-        partial.reset(new float[static_cast<std::size_t>(m) * n]);
+    ScratchBuffer<T> local_partial;
+    T* partial = kp == 2 ? (retained_partial ? *retained_partial : local_partial).get(std::size_t(m) * n) : nullptr;
     for_jobs(rp * cp * kp, workers, [&](int job) {
         const auto tile = output_tile(job);
         const auto [row, col, rows, cols] = tile;
@@ -531,7 +631,7 @@ inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, cons
         const int inner = tile_boundary(pi, kp, k);
         const int width = tile_boundary(pi + 1, kp, k) - inner;
         const int ld = pi ? rows : ldc;
-        float* dst = pi ? partial.get() + tile.partial_offset(m) : c + row + static_cast<std::size_t>(col) * ldc;
+        T* dst = pi ? partial + tile.partial_offset(m) : c + row + static_cast<std::size_t>(col) * ldc;
         kernel(rows, cols, width, a + row + static_cast<std::size_t>(inner) * lda, lda,
                b + inner + static_cast<std::size_t>(col) * ldb, ldb, dst, ld, local_depth);
     });
@@ -541,7 +641,7 @@ inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, cons
             const auto [row, col, rows, cols] = tile;
             const int half = i / (rp * cp);
             const int first = half ? cols / 2 : 0, last = half ? cols : cols / 2;
-            const float* src = partial.get() + tile.partial_offset(m) + static_cast<std::size_t>(first) * rows;
+            const T* src = partial + tile.partial_offset(m) + static_cast<std::size_t>(first) * rows;
             store_product(rows, last - first, src, rows,
                           c + row + static_cast<std::size_t>(col + first) * ldc, ldc, true);
         });
@@ -551,12 +651,25 @@ inline bool multiply_parallel(int m, int n, int k, const float* a, int lda, cons
 
 } // namespace strassen_detail
 
+enum class xgemms_schedule { automatic, task_graph, packed_tiles, classical };
+
 // Column-major C = A*B. A, B and C are disjoint.
-// Depth is the maximum recursion depth. Serial aligned shapes use every level.
-template <int Depth = 1>
+// The default selects a kernel and parallel depth from the shape and team size.
+// A positive Depth caps recursion. Serial aligned shapes use every requested level.
+// packed_tiles packs each input panel once and runs Depth levels per panel product (1..6).
+// Workers claim disjoint output tiles; the final wave uses narrower column strips.
+// Shapes too small for one recursive tile use the standard capped path.
+// task_graph at depth 1 uses a rectangular fused level for either precision; FP32 depths 2..6 use a square core.
+// classical at depth 0 explicitly selects GEMM without recursion.
+template <int Depth = 0, xgemms_schedule Schedule = xgemms_schedule::automatic>
 void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
-    static_assert(Depth >= 1 && Depth <= std::numeric_limits<int>::digits - 6,
-                  "Depth must be positive and leave room for a 32-wide leaf in int dimensions");
+    static_assert(Depth >= 0 && Depth <= std::numeric_limits<int>::digits - 6, "Unsupported Strassen depth");
+    static_assert(Schedule != xgemms_schedule::task_graph || (Depth >= 1 && Depth <= 6),
+                  "The parallel task graph supports depths 1 through 6");
+    static_assert(Schedule != xgemms_schedule::classical || Depth == 0, "Classical GEMM requires depth 0");
+    static_assert(Schedule != xgemms_schedule::packed_tiles || (Depth >= 1 && Depth <= 6),
+                  "Packed tiles support explicit depths 1 through 6");
+    constexpr int limit = Depth ? Depth : 1;
     if (m < 0 || n < 0 || k < 0)
         throw std::invalid_argument("M, N and K must be nonnegative");
     if (m == 0 || n == 0)
@@ -570,54 +683,181 @@ void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ld
 
     const double work = static_cast<double>(m) * n * k;
     const int workers = work < strassen_detail::min_parallel_work ? 1 : strassen_detail::workers_for(work);
-    if (workers > 1) {
+    if constexpr (Schedule == xgemms_schedule::classical) {
+        strassen_detail::skinny_tiles(m, n, k, a, lda, b, ldb, c, ldc, workers);
+        return;
+    }
+    if constexpr (Schedule == xgemms_schedule::task_graph && Depth == 1) {
+        if (strassen_detail::multiply_fused_level(m, n, k, a, lda, b, ldb, c, ldc, workers)) return;
+    }
+    if constexpr (Schedule == xgemms_schedule::packed_tiles) {
         try {
-            if (strassen_detail::multiply_parallel(m, n, k, a, lda, b, ldb, c, ldc, Depth, workers,
-                                                   strassen_detail::multiply_tile<Depth, false>))
+            if (strassen_detail::multiply_packed_tiles(Depth, m, n, k, a, lda, b, ldb, c, ldc, workers,
+                                                       strassen_detail::recurse<Depth, float>)) return;
+        } catch (const std::bad_alloc&) {
+            // All allocation precedes packing and output writes.
+        }
+    }
+    if constexpr (!Depth) {
+        if (strassen_detail::use_skinny_product<float>(m, n, k)) {
+            strassen_detail::skinny_tiles(m, n, k, a, lda, b, ldb, c, ldc, workers);
+            return;
+        }
+        const int side = (std::min)({m, n, k});
+        const bool near_square = (std::max)({m, n, k}) - side <= side / 16;
+        if (workers == 1 && near_square && side >= 1536) {
+            // A single worker can recurse further without competing for shared bandwidth.
+            if (side >= 6144) return sgemms<5>(m, n, k, a, lda, b, ldb, c, ldc);
+            if (side >= 3072) return sgemms<4>(m, n, k, a, lda, b, ldb, c, ldc);
+            return sgemms<3>(m, n, k, a, lda, b, ldb, c, ldc);
+        }
+        if (workers > 1 && near_square && side >= 4096) {
+            // Larger teams benefit from independently claimable output tiles.
+            // Keep the last global product near 1024 to limit intermediate traffic.
+            if (workers >= 16 && side >= 12288)
+                return sgemms<4, xgemms_schedule::task_graph>(m, n, k, a, lda, b, ldb, c, ldc);
+            if (workers >= 16 && side >= 6144)
+                return sgemms<3, xgemms_schedule::task_graph>(m, n, k, a, lda, b, ldb, c, ldc);
+            if (workers >= 16)
+                return sgemms<2, xgemms_schedule::task_graph>(m, n, k, a, lda, b, ldb, c, ldc);
+            return sgemms<5>(m, n, k, a, lda, b, ldb, c, ldc);
+        }
+    }
+    if (workers > 1) {
+        if constexpr (Schedule == xgemms_schedule::task_graph && Depth >= 2) {
+            constexpr int alignment = 32 << Depth;
+            const int core = (std::min)({m, n, k}) / alignment * alignment;
+            if (core && strassen_detail::multiply_task_graph(Depth, core, a, lda, b, ldb, c, ldc, workers)) {
+                if (k > core) {
+                    const int jobs = (std::min)(workers, core);
+                    strassen_detail::for_jobs(jobs, jobs, [&](int i) {
+                        const int first = static_cast<int>(static_cast<long long>(core) * i / jobs);
+                        const int end = static_cast<int>(static_cast<long long>(core) * (i + 1) / jobs);
+                        strassen_detail::gemm(core, end - first, k - core, a + std::size_t(core) * lda, lda,
+                            b + std::size_t(first) * ldb + core, ldb, c + std::size_t(first) * ldc, ldc, true);
+                    });
+                }
+                if (n > core)
+                    sgemms<Depth>(core, n - core, k, a, lda, b + std::size_t(core) * ldb, ldb,
+                                  c + std::size_t(core) * ldc, ldc);
+                if (m > core) sgemms<Depth>(m - core, n, k, a + core, lda, b, ldb, c + core, ldc);
+                return;
+            }
+        }
+        try {
+            if (strassen_detail::multiply_parallel(m, n, k, a, lda, b, ldb, c, ldc, limit, workers,
+                                                   strassen_detail::multiply_tile<limit, false>))
                 return;
         } catch (const std::bad_alloc&) {
             // All workers have joined. Serial C=A*B overwrites any completed tiles.
         }
     }
-    strassen_detail::multiply_tile<Depth>(m, n, k, a, lda, b, ldb, c, ldc);
+    strassen_detail::multiply_tile<limit>(m, n, k, a, lda, b, ldb, c, ldc);
 }
 
 // Row-major C = A*B with disjoint matrices. Row strides are in float elements.
 // For compact matrices, lda = k, ldb = n and ldc = n.
-template <int Depth = 1>
+template <int Depth = 0, xgemms_schedule Schedule = xgemms_schedule::automatic>
 inline void sgemms_row_major(int m, int n, int k, const float* a, int lda, const float* b, int ldb,
                              float* c, int ldc) {
     // The same buffers represent C^T = B^T * A^T in column-major order.
-    sgemms<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+    sgemms<Depth, Schedule>(n, m, k, b, ldb, a, lda, c, ldc);
 }
 
-// Single-threaded column-major FP64 C = A*B. Depth is the maximum recursion depth.
-// The default selects a depth from the shape. Explicit depths keep eligible cores at that depth.
-template <int Depth = 0>
-void dgemms(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc) {
+namespace strassen_detail {
+template <int Depth, xgemms_schedule Schedule>
+void dgemms_impl(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc,
+                 DoubleScratch* scratch) {
     static_assert(Depth >= 0 && Depth <= 25, "Unsupported Strassen depth");
+    static_assert(Schedule != xgemms_schedule::task_graph || Depth == 1, "FP64 supports a single fused graph level");
+    static_assert(Schedule != xgemms_schedule::classical || Depth == 0, "Classical GEMM requires depth 0");
+    static_assert(Schedule != xgemms_schedule::packed_tiles || (Depth >= 1 && Depth <= 6),
+                  "Packed tiles support explicit depths 1 through 6");
     if (m < 0 || n < 0 || k < 0) throw std::invalid_argument("M, N and K must be nonnegative");
     if (m == 0 || n == 0) return;
     if (ldc < m || (k != 0 && (lda < m || ldb < k))) throw std::invalid_argument("Leading dimensions are too small");
+    if (k == 0) {
+        for (int j = 0; j < n; ++j) std::fill_n(c + std::size_t(j) * ldc, m, 0.0);
+        return;
+    }
+    const double work = static_cast<double>(m) * n * k;
+    const int workers = work < min_parallel_work ? 1 : workers_for(work);
+    if constexpr (Schedule == xgemms_schedule::classical) {
+        skinny_tiles(m, n, k, a, lda, b, ldb, c, ldc, workers);
+        return;
+    }
+    if constexpr (Schedule == xgemms_schedule::task_graph && Depth == 1) {
+        if (multiply_fused_level(m, n, k, a, lda, b, ldb, c, ldc, workers)) return;
+    }
+    if constexpr (Schedule == xgemms_schedule::packed_tiles) {
+        try {
+            if (multiply_packed_tiles(Depth, m, n, k, a, lda, b, ldb, c, ldc, workers,
+                                      recurse<Depth, double>)) return;
+        } catch (const std::bad_alloc&) {
+            // All allocation precedes packing and output writes.
+        }
+    }
     constexpr int limit = Depth ? Depth : 8;
-    constexpr auto kernels = strassen_detail::aligned_kernels<double>(std::make_index_sequence<limit>{});
+    constexpr auto kernels = aligned_kernels<double>(std::make_index_sequence<limit>{});
     int depth = limit;
     if constexpr (!Depth) {
+        if (use_skinny_product<double>(m, n, k)) {
+            skinny_tiles(m, n, k, a, lda, b, ldb, c, ldc, workers);
+            return;
+        }
         depth = 1;
         const int shortest = (std::min)({m, n, k});
         if (shortest >= 768)
             while (depth < limit && shortest / (1 << depth) >= 256) ++depth;
     }
-    if (k == 0) {
-        for (int j = 0; j < n; ++j) std::fill_n(c + std::size_t(j) * ldc, m, 0.0);
-        return;
+    if (workers > 1) {
+        const auto tile = [&](int rows, int cols, int width, const double* lhs, int la, const double* rhs,
+                              int lb, double* dst, int lc, int levels) {
+            multiply_blocks(Block{0, 0, 0, rows, cols, width, levels, false}, lhs, la, rhs, lb, dst, lc,
+                            kernels, scratch ? &scratch->tiles[current_worker()] : nullptr);
+        };
+        try {
+            if (scratch) scratch->reserve_tiles(workers);
+            if (multiply_parallel(m, n, k, a, lda, b, ldb, c, ldc, depth, workers, tile,
+                                  scratch ? &scratch->partial : nullptr)) return;
+        } catch (const std::bad_alloc&) {
+            // Joined tiles can be safely overwritten by the serial calculation.
+            if (scratch) *scratch = DoubleScratch{};
+        }
     }
-    strassen_detail::multiply_blocks(strassen_detail::Block{0, 0, 0, m, n, k, depth, false},
-                                     a, lda, b, ldb, c, ldc, kernels);
+    if (scratch) scratch->reserve_tiles(1);
+    multiply_blocks(Block{0, 0, 0, m, n, k, depth, false}, a, lda, b, ldb, c, ldc,
+                    kernels, scratch ? &scratch->tiles[0] : nullptr);
 }
 
-template <int Depth = 0>
+} // namespace strassen_detail
+
+// Column-major FP64 C = A*B. Depth caps recursion; the default chooses from the shape.
+template <int Depth = 0, xgemms_schedule Schedule = xgemms_schedule::automatic>
+void dgemms(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc) {
+    strassen_detail::dgemms_impl<Depth, Schedule>(m, n, k, a, lda, b, ldb, c, ldc, nullptr);
+}
+
+// For repeated FP64 calls with a tuned depth. One workspace per concurrent call stream.
+// It grows on demand and releases its buffers on destruction. Matrix contents are never cached.
+class dgemms_workspace {
+    strassen_detail::DoubleScratch scratch_;
+
+public:
+    template <int Depth = 0>
+    void multiply(int m, int n, int k, const double* a, int lda, const double* b, int ldb, double* c, int ldc) {
+        strassen_detail::dgemms_impl<Depth, xgemms_schedule::automatic>(m, n, k, a, lda, b, ldb, c, ldc, &scratch_);
+    }
+
+    template <int Depth = 0>
+    void multiply_row_major(int m, int n, int k, const double* a, int lda, const double* b, int ldb,
+                            double* c, int ldc) {
+        multiply<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+    }
+};
+
+template <int Depth = 0, xgemms_schedule Schedule = xgemms_schedule::automatic>
 inline void dgemms_row_major(int m, int n, int k, const double* a, int lda, const double* b, int ldb,
                              double* c, int ldc) {
-    dgemms<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+    dgemms<Depth, Schedule>(n, m, k, b, ldb, a, lda, c, ldc);
 }
