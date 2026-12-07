@@ -23,6 +23,29 @@ struct Shape {
     int m, n, k;
 };
 
+// Compensate both product rounding and the dot-product summation.
+// On MSVC, long double has the same precision as double.
+struct Reference {
+    double hi = 0, lo = 0, magnitude = 0;
+
+    void add(double a, double b) {
+        const double p = a * b, sum = hi + p, t = sum - hi;
+        lo += ((hi - (sum - t)) + (p - t)) + std::fma(a, b, -p);
+        hi = sum;
+        magnitude += std::abs(p);
+    }
+
+    double error(double actual) const { return std::abs((actual - hi) - lo); }
+
+    template <typename T = double>
+    double check(T actual, int epsilon_limit = 32) const {
+        const double scaled = error(actual) / std::max(1.0, magnitude);
+        if (!(scaled <= epsilon_limit * std::numeric_limits<T>::epsilon()))
+            throw std::runtime_error("GEMM reference check failed");
+        return scaled;
+    }
+};
+
 inline DWORD_PTR fastest_core_mask(int count) {
     ULONG bytes = 0;
     GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);

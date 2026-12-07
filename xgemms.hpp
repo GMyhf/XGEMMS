@@ -443,8 +443,14 @@ struct BlockScratch {
     ScratchBuffer<T> recursion, product;
 };
 
+template <typename T>
+struct ParallelScratch {
+    ScratchBuffer<T> frontier, padding;
+};
+
 struct DoubleScratch {
     ScratchBuffer<double> partial;
+    ParallelScratch<double> parallel;
     std::vector<BlockScratch<double>> tiles;
 
     void reserve_tiles(int workers) {
@@ -534,6 +540,9 @@ bool multiply_fused_level(int m, int n, int k, const T* a, int lda, const T* b, 
                           T* c, int ldc, int workers);
 bool multiply_task_graph(int depth, int n, const float* a, int lda, const float* b, int ldb,
                          float* c, int ldc, int workers);
+template <typename T>
+bool multiply_parallel_strassen(int m, int n, int k, int depth, const T* a, int lda, const T* b, int ldb,
+                                T* c, int ldc, int workers, ParallelScratch<T>* retained = nullptr);
 template <typename T>
 constexpr bool fits_packed_tile(int depth, int m, int n, int k) {
     constexpr bool fp32 = std::is_same_v<T, float>;
@@ -662,7 +671,12 @@ enum class xgemms_schedule { automatic, task_graph, packed_tiles, classical };
 // task_graph at depth 1 uses a rectangular fused level for either precision; FP32 depths 2..6 use a square core.
 // classical at depth 0 explicitly selects GEMM without recursion.
 template <int Depth = 0, xgemms_schedule Schedule = xgemms_schedule::automatic>
-void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc);
+
+namespace strassen_detail {
+template <int Depth, xgemms_schedule Schedule>
+void sgemms_impl(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc,
+                 ParallelScratch<float>* scratch) {
     static_assert(Depth >= 0 && Depth <= std::numeric_limits<int>::digits - 6, "Unsupported Strassen depth");
     static_assert(Schedule != xgemms_schedule::task_graph || (Depth >= 1 && Depth <= 6),
                   "The parallel task graph supports depths 1 through 6");
@@ -697,6 +711,10 @@ void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ld
         } catch (const std::bad_alloc&) {
             // All allocation precedes packing and output writes.
         }
+    }
+    if constexpr (Schedule == xgemms_schedule::automatic && (Depth == 0 || Depth == 5 || Depth == 6)) {
+        if (workers > 1 && multiply_parallel_strassen(m, n, k, Depth, a, lda, b, ldb, c, ldc, workers, scratch))
+            return;
     }
     if constexpr (!Depth) {
         if (strassen_detail::use_skinny_product<float>(m, n, k)) {
@@ -754,6 +772,29 @@ void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ld
     }
     strassen_detail::multiply_tile<limit>(m, n, k, a, lda, b, ldb, c, ldc);
 }
+} // namespace strassen_detail
+
+template <int Depth, xgemms_schedule Schedule>
+void sgemms(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+    strassen_detail::sgemms_impl<Depth, Schedule>(m, n, k, a, lda, b, ldb, c, ldc, nullptr);
+}
+
+// Reuse parallel scratch across repeated FP32 calls. Use one workspace per concurrent call stream.
+// The buffers grow on demand and are released on destruction.
+class sgemms_workspace {
+    strassen_detail::ParallelScratch<float> scratch_;
+
+public:
+    template <int Depth = 0>
+    void multiply(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+        strassen_detail::sgemms_impl<Depth, xgemms_schedule::automatic>(m, n, k, a, lda, b, ldb, c, ldc, &scratch_);
+    }
+
+    template <int Depth = 0>
+    void multiply_row_major(int m, int n, int k, const float* a, int lda, const float* b, int ldb, float* c, int ldc) {
+        multiply<Depth>(n, m, k, b, ldb, a, lda, c, ldc);
+    }
+};
 
 // Row-major C = A*B with disjoint matrices. Row strides are in float elements.
 // For compact matrices, lda = k, ldb = n and ldc = n.
@@ -796,6 +837,10 @@ void dgemms_impl(int m, int n, int k, const double* a, int lda, const double* b,
         } catch (const std::bad_alloc&) {
             // All allocation precedes packing and output writes.
         }
+    }
+    if constexpr (Schedule == xgemms_schedule::automatic && (Depth == 0 || Depth == 5 || Depth == 6)) {
+        if (workers > 1 && multiply_parallel_strassen(m, n, k, Depth, a, lda, b, ldb, c, ldc, workers,
+                                                       scratch ? &scratch->parallel : nullptr)) return;
     }
     constexpr int limit = Depth ? Depth : 8;
     constexpr auto kernels = aligned_kernels<double>(std::make_index_sequence<limit>{});

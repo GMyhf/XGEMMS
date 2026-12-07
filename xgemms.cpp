@@ -290,6 +290,13 @@ static inline void pack_geam(int count, const T* x, const T* y, T* __restrict ds
     }
 }
 
+template <typename T>
+static inline void pack_geam(Combine op, int count, const T* x, const T* y, T* dst) {
+    if (op == Combine::Add) pack_geam<Combine::Add>(count, x, y, dst);
+    else if (op == Combine::Subtract) pack_geam<Combine::Subtract>(count, x, y, dst);
+    else std::copy_n(x, count, dst);
+}
+
 // A product can already occupy its output quadrant; read all seven values before storing.
 template <typename T>
 static inline void reconstruct(int count, const T* m1, const T* m2, const T* m3, const T* m4,
@@ -308,38 +315,40 @@ static inline void reconstruct(int count, const T* m1, const T* m2, const T* m3,
     }
 }
 
-// The two packers evaluate input GEAMs. The optional output GEAM receives
-// a completed microtile column exactly once, after its last K panel.
+constexpr int pack_rows = 32;
+
+// Select the FP32 input GEAM once for the whole packed panel.
+template <int Width>
+static inline void pack_panel(Combine op, int cols, const float* x, const float* y, int ld, float* to) {
+    if (op == Combine::Copy) {
+        for (int j = 0; j < cols; ++j)
+            std::copy_n(x + size_t(j) * ld, Width, to + j * Width);
+    } else if (op == Combine::Add) {
+        for (int j = 0; j < cols; ++j)
+            pack_geam<Combine::Add>(Width, x + size_t(j) * ld, y + size_t(j) * ld, to + j * Width);
+    } else {
+        for (int j = 0; j < cols; ++j)
+            pack_geam<Combine::Subtract>(Width, x + size_t(j) * ld, y + size_t(j) * ld, to + j * Width);
+    }
+}
+
+// The packers evaluate the input GEAMs. FP32 finishes each microtile on its last K
+// panel. FP64 finishes contiguous output columns after all K panels.
 template <int KC, int Cols, typename T, class PackA, class PackB, class Finish>
-static void gemm_geam(int rows, int cols, int k, int lda, int ldb, T* product, int pitch,
-                      const PackA& pack_a, const PackB& pack_b, const Finish& finish) {
-    constexpr bool has_output_geam = !std::is_same_v<Finish, std::nullptr_t>;
+static void gemm_geam(int rows, int cols, int k, T* product, int pitch,
+                      const PackA& pack_a, const PackB& pack_b, bool apply_output_geam, const Finish& finish,
+                      int first) {
+    constexpr bool microtile_geam = std::is_same_v<T, float> && !std::is_same_v<Finish, std::nullptr_t>;
     constexpr int mr = 64 / sizeof(T);
-    // Pack two register tiles at a time. The FP32 scheduler supplies full 32-row panels.
-    constexpr int pack_rows = 2 * mr;
+    // Reuse each 32-row A panel for all columns. FP64 also accepts partial panels.
     alignas(64) T pa[KC * pack_rows], pb[KC * Cols];
-    for (int p = 0; p < k;) {
+    for (int p = first; p < k;) {
         const int kb = std::min(KC, k - p);
-        const bool last = kb == k - p;
-        for (int j = 0; j < cols; ++j) {
-            const size_t src = size_t(j) * ldb + p;
-            pack_b(src, kb, pb + j * KC);
-        }
+        const bool post = microtile_geam && apply_output_geam && kb == k - p;
+        pack_b(p, kb, cols, pb);
         for (int row = 0; row < rows; row += pack_rows) {
             const int active = std::is_same_v<T, float> ? pack_rows : std::min(pack_rows, rows - row);
-            if (active == pack_rows) {
-                for (int t = 0; t < kb; ++t) {
-                    const size_t src = size_t(p + t) * lda + row;
-                    pack_a(src, pack_rows, pa + t * pack_rows);
-                }
-            } else {
-                for (int t = 0; t < kb; ++t) {
-                    const size_t src = size_t(p + t) * lda + row;
-                    T* dest = pa + t * pack_rows;
-                    pack_a(src, active, dest);
-                    std::fill(dest + active, dest + pack_rows, T{});
-                }
-            }
+            pack_a(p, row, kb, active, pa);
             for (int col = 0; col < cols;) {
                 const int left_cols = cols - col;
                 const int width = left_cols >= 6 ? 6 : left_cols >= 4 ? 4 : left_cols >= 2 ? 2 : 1;
@@ -360,15 +369,14 @@ static void gemm_geam(int rows, int cols, int k, int lda, int ldb, T* product, i
                         prev = edge;
                         prev_ld = mr;
                     }
-                    const bool post = has_output_geam && last;
                     T* result = post || live < mr ? edge : dst;
                     const int ld = result == edge ? mr : pitch;
                     if (width == 6) microkernel<6>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
                     else if (width == 4) microkernel<4>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
                     else if (width == 2) microkernel<2>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
                     else microkernel<1>(kb, lhs, pack_rows, rhs, KC, prev, prev_ld, result, ld, p != 0);
-                    if constexpr (has_output_geam) {
-                        if (last) {
+                    if constexpr (microtile_geam) {
+                        if (post) {
                             for (int j = 0; j < width; ++j)
                                 finish(row + r, col + j, live, edge + j * mr);
                             continue;
@@ -384,50 +392,78 @@ static void gemm_geam(int rows, int cols, int k, int lda, int ldb, T* product, i
         }
         p += kb;
     }
-}
-
-template <Product P, int KC, int Cols, bool Reconstruct, typename T>
-static void strassen_product(int rows, int cols, int k, const std::array<const T*, 4>& a, int lda,
-                             const std::array<const T*, 4>& b, int ldb, const std::array<T*, 4>& c, int ldc,
-                             T* dst, int pitch, const T* scratch) {
-    constexpr auto left = schedule[P].a, right = schedule[P].b;
-    const auto pack_a = [&](size_t src, int n, T* to) {
-        pack_geam<left.operation>(n, a[left.first] + src, a[left.second] + src, to);
-    };
-    const auto pack_b = [&](size_t src, int n, T* to) {
-        pack_geam<right.operation>(n, b[right.first] + src, b[right.second] + src, to);
-    };
-    if constexpr (Reconstruct && P == M7) {
-        const auto finish = [&](int row, int col, int n, const T* m7) {
-            const size_t out = size_t(col) * ldc + row;
-            const T* m1 = scratch + size_t(col) * rows + row;
-            const T* m4 = m1 + size_t(rows) * cols;
-            const T* m5 = m4 + size_t(rows) * cols;
-            reconstruct(n, m1, c[Q22] + out, c[Q11] + out, m4, m5, c[Q12] + out, m7,
-                        c[Q11] + out, c[Q12] + out, c[Q21] + out, c[Q22] + out);
-        };
-        if constexpr (std::is_same_v<T, double>) {
-            // For one short K panel, run the same output GEAM on contiguous tile columns.
-            if (k <= KC) {
-                gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, nullptr);
-                for (int j = 0; j < cols; ++j) finish(0, j, rows, dst + size_t(j) * pitch);
-                return;
-            }
-        }
-        gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, finish);
-    } else {
-        gemm_geam<KC, Cols>(rows, cols, k, lda, ldb, dst, pitch, pack_a, pack_b, nullptr);
+    if constexpr (std::is_same_v<T, double> && !std::is_same_v<Finish, std::nullptr_t>) {
+        if (apply_output_geam)
+            for (int col = 0; col < cols; ++col)
+                finish(0, col, rows, product + size_t(col) * pitch);
     }
 }
 
-template <int KC, int Cols, bool Reconstruct, typename T, std::size_t... I>
-static constexpr auto product_kernels(std::index_sequence<I...>) {
-    return std::array{&strassen_product<static_cast<Product>(I), KC, Cols, Reconstruct, T>...};
+template <int KC, int Cols, typename T>
+static void strassen_product(int index, int rows, int cols, int k, const std::array<const T*, 4>& a, int lda,
+                             const std::array<const T*, 4>& b, int ldb, const std::array<T*, 4>& c, int ldc,
+                             T* dst, int pitch, const T* scratch, int scratch_ld = 0,
+                             const std::array<T*, 4>* output = nullptr, int output_ld = 0,
+                             int first = 0, bool last_panel = true) {
+    const auto left = schedule[index].a, right = schedule[index].b;
+    const T* ax = a[left.first];
+    const T* ay = a[left.second];
+    const T* bx = b[right.first];
+    const T* by = b[right.second];
+    const auto pack_a = [&](int p, int row, int kb, int active, T* to) {
+        const size_t offset = size_t(p) * lda + row;
+        const T* x = ax + offset;
+        const T* y = ay + offset;
+        if constexpr (std::is_same_v<T, float>) {
+            pack_panel<pack_rows>(left.operation, kb, x, y, lda, to);
+        } else if (active == pack_rows) {
+            for (int t = 0; t < kb; ++t)
+                pack_geam(left.operation, pack_rows, x + size_t(t) * lda, y + size_t(t) * lda, to + t * pack_rows);
+        } else {
+            for (int t = 0; t < kb; ++t) {
+                T* dst = to + t * pack_rows;
+                pack_geam(left.operation, active, x + size_t(t) * lda, y + size_t(t) * lda, dst);
+                std::fill(dst + active, dst + pack_rows, T{});
+            }
+        }
+    };
+    const auto pack_b = [&](int p, int kb, int columns, T* to) {
+        if constexpr (std::is_same_v<T, float>) {
+            if (kb == KC) {
+                pack_panel<KC>(right.operation, columns, bx + p, by + p, ldb, to);
+                return;
+            }
+        }
+        for (int j = 0; j < columns; ++j) {
+            const size_t offset = size_t(j) * ldb + p;
+            pack_geam(right.operation, kb, bx + offset, by + offset, to + j * KC);
+        }
+    };
+    const auto finish = [&](int row, int col, int n, const T* m7) {
+        const size_t from = size_t(col) * ldc + row;
+        const int scratch_pitch = scratch_ld ? scratch_ld : rows;
+        const auto area = size_t(scratch_pitch) * cols;
+        const T* m1 = scratch + size_t(col) * scratch_pitch + row;
+        const T* m4 = m1 + area;
+        const T* m5 = m4 + area;
+        const auto& result = output ? *output : c;
+        const size_t to = size_t(col) * (output ? output_ld : ldc) + row;
+        reconstruct(n, m1, c[Q22] + from, c[Q11] + from, m4, m5, c[Q12] + from, m7,
+                    result[Q11] + to, result[Q12] + to, result[Q21] + to, result[Q22] + to);
+    };
+    const bool merge = index == M7 && scratch != nullptr && last_panel;
+    if constexpr (std::is_same_v<T, float>) {
+        if (!merge) {
+            gemm_geam<KC, Cols>(rows, cols, k, dst, pitch, pack_a, pack_b, false, nullptr, first);
+            return;
+        }
+    }
+    gemm_geam<KC, Cols>(rows, cols, k, dst, pitch, pack_a, pack_b, merge, finish, first);
 }
 
-// Four products use C as workspace; M1, M4 and M5 stay in tile-local storage.
-// M7 reconstructs all four quadrants from completed products.
-template <int KC, int Cols, int Rows, typename T>
+// A regular leaf reuses C for four products. A panel-interleaved leaf keeps
+// its products local and reconstructs all four quadrants on the final K panel.
+template <int KC, int Cols, int Rows, bool InterleaveK = false, typename T>
 static void leaf_tile(int rows, int cols, int k, const std::array<const T*, 4>& a, int lda, int row,
                       const std::array<const T*, 4>& b, int ldb, int col, const std::array<T*, 4>& c, int ldc) {
     auto qa = a;
@@ -436,17 +472,34 @@ static void leaf_tile(int rows, int cols, int k, const std::array<const T*, 4>& 
     for (auto& ptr : qa) ptr += row;
     for (auto& ptr : qb) ptr += size_t(col) * ldb;
     for (auto& ptr : qc) ptr += size_t(col) * ldc + row;
-    alignas(64) T scratch[3 * Rows * Cols];
-    const auto dst = workspace_products(qc, ldc, scratch, rows, cols);
-    constexpr auto products = product_kernels<KC, Cols, true, T>(std::make_index_sequence<ProductCount>{});
-    for (int i = 0; i < ProductCount; ++i)
-        products[i](rows, cols, k, qa, lda, qb, ldb, qc, ldc, dst[i].data, dst[i].ld, scratch);
+    constexpr int padding = InterleaveK ? 8 : 0;
+    constexpr auto capacity = std::size_t(Rows + padding) * Cols;
+    const int scratch_ld = rows + padding;
+    alignas(64) T scratch[3 * capacity];
+    const auto multiply = [&](const std::array<T*, 4>& products, int ld, const std::array<T*, 4>* output) {
+        const auto dst = workspace_products(products, ld, scratch, scratch_ld, cols);
+        // On a long reduction, reuse each K panel across all seven products.
+        for (int first = 0; first < k;) {
+            const int end = InterleaveK ? first + std::min(KC, k - first) : k;
+            for (int i = 0; i < ProductCount; ++i)
+                strassen_product<KC, Cols>(i, rows, cols, end, qa, lda, qb, ldb, products, ld,
+                    dst[i].data, dst[i].ld, scratch, scratch_ld, output, ldc, first, end == k);
+            first = end;
+        }
+    };
+    if constexpr (InterleaveK) {
+        // Use a cache-line skew in the local products and reconstruct directly into C.
+        alignas(64) T local[4 * capacity];
+        multiply({local, local + capacity, local + 2 * capacity, local + 3 * capacity}, scratch_ld, &qc);
+    } else {
+        multiply(qc, ldc, nullptr);
+    }
 }
 
 void multiply_product_256(int index, const InputQuadrants& a, int lda, const InputQuadrants& b, int ldb,
                           ProductBlock result) {
-    constexpr auto products = product_kernels<256, 256, false, float>(std::make_index_sequence<ProductCount>{});
-    products[index](256, 256, 256, a, lda, b, ldb, {result.data}, result.ld, result.data, result.ld, nullptr);
+    strassen_product<256, 256, float>(index, 256, 256, 256, a, lda, b, ldb,
+                                      {result.data}, result.ld, result.data, result.ld, nullptr);
 }
 
 template <typename Block, typename T>
@@ -472,9 +525,7 @@ static void combine_operand(int rows, int cols, const std::array<const T*, 4>& s
         const T* x = source[op.first] + size_t(col) * ld;
         const T* y = source[op.second] + size_t(col) * ld;
         T* to = dst + size_t(col) * dst_ld;
-        if (op.operation == Combine::Add) pack_geam<Combine::Add>(rows, x, y, to);
-        else if (op.operation == Combine::Subtract) pack_geam<Combine::Subtract>(rows, x, y, to);
-        else std::copy_n(x, rows, to);
+        pack_geam(op.operation, rows, x, y, to);
     }
 }
 
@@ -529,7 +580,7 @@ namespace {
 
 // One job owns matching tiles in all four output quadrants. Its seven
 // products and their reconstruction stay local to the same worker.
-template <int TileRows, int TileCols = TileRows, bool FullHalfK = false, typename T>
+template <int TileRows, int TileCols = TileRows, bool FullHalfK = false, int PanelK = 0, int SlabK = 0, typename T>
 bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
                  T* c, int ldc, int workers) {
     constexpr bool single = std::is_same_v<T, float>;
@@ -553,7 +604,13 @@ bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
     const int edge_row = lower == mh ? mh : lower / TileRows * TileRows;
     const int edge_rows = mh - edge_row;
     const int edge_tile = std::min(TileRows, edge_rows);
-    std::unique_ptr<T[]> edge_a, edge_c;
+    constexpr auto tile_area = std::size_t(TileRows) * TileCols;
+    const int first_width = SlabK ? std::min(kh, SlabK) : kh;
+    std::unique_ptr<T[]> edge_a, edge_c, partial;
+    if (first_width < kh) {
+        partial.reset(new (std::nothrow) T[std::size_t(workers) * 4 * tile_area]);
+        if (!partial) return false;
+    }
     if (edge_rows) {
         edge_a.reset(new (std::nothrow) T[std::size_t(4) * edge_rows * kh]);
         edge_c.reset(new (std::nothrow) T[std::size_t(workers) * 4 * edge_tile * TileCols]);
@@ -596,7 +653,25 @@ bool fused_level(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
                           : qc[q] + row + std::size_t(col) * ldc;
         }
         const int la = edge ? edge_rows : lda, lc = edge ? rows : ldc;
-        leaf_tile<128, TileCols, TileRows>(rows, cols, kh, left, la, 0, right, ldb, 0, out, lc);
+        constexpr int kc = PanelK ? PanelK : (single ? 128 : 48);
+        leaf_tile<kc, TileCols, TileRows>(rows, cols, first_width, left, la, 0, right, ldb, 0, out, lc);
+        if constexpr (SlabK > 0) {
+            if (first_width < kh) {
+                // Complete all seven products on a K slab while its operand panels are hot.
+                std::array<T*, 4> temporary;
+                for (int q = 0; q < 4; ++q)
+                    temporary[q] = partial.get() + (std::size_t(worker) * 4 + q) * tile_area;
+                for (int start = first_width; start < kh; start += SlabK) {
+                    auto left_slab = left, right_slab = right;
+                    for (auto& block : left_slab) block += std::size_t(start) * la;
+                    for (auto& block : right_slab) block += start;
+                    leaf_tile<kc, TileCols, TileRows>(rows, cols, std::min(SlabK, kh - start), left_slab, la, 0,
+                                                    right_slab, ldb, 0, temporary, rows);
+                    for (int q = 0; q < 4; ++q)
+                        store_product(rows, cols, temporary[q], rows, out[q], lc, true);
+                }
+            }
+        }
 
         if (!edge && k == 2 * kh) continue;
         for (int q = 0; q < 4; ++q) {
@@ -636,42 +711,59 @@ template bool multiply_fused_level(int, int, int, const double*, int, const doub
 #ifdef _OPENMP
 namespace {
 
+constexpr auto graph_sum_offsets = [] {
+    std::array<int, ProductCount + 1> offsets{};
+    for (int slot = 0; slot < ProductCount; ++slot)
+        offsets[slot + 1] = offsets[slot] + (schedule[slot].a.operation != Combine::Copy) +
+                            (schedule[slot].b.operation != Combine::Copy);
+    return offsets;
+}();
+
+template <typename T>
 struct GraphTeam {
     // Each default (tied) OpenMP task resumes on its original worker.
-    struct Worker { std::unique_ptr<float[]> blocks[7][3]; };
+    struct Worker { std::unique_ptr<T[]> blocks[7][3]; };
     std::unique_ptr<Worker[]> workers;
     std::atomic<bool> failed{false};
+    bool interleave_k = false;
+    int retained_depth = 0;
+    T* top_products = nullptr;
+    T* top_sums = nullptr;
     explicit GraphTeam(int count) : workers(new (std::nothrow) Worker[count]) {}
 };
 
+template <typename T>
 class GraphBuffer {
-    std::unique_ptr<float[]> data;
-    std::unique_ptr<float[]>* reusable = nullptr;
+    std::unique_ptr<T[]> data;
+    std::unique_ptr<T[]>* reusable = nullptr;
+    T* borrowed;
 
 public:
-    GraphBuffer(GraphTeam& team, int depth, int count, std::size_t area) {
+    GraphBuffer(GraphTeam<T>& team, int depth, int count, std::size_t area, T* storage)
+        : borrowed(storage) {
+        if (borrowed) return;
         const auto size = count * area;
         // At a given depth each of the three block sizes is constant for this call.
         if (size <= 1024 * 1024) {
             reusable = &team.workers[omp_get_thread_num()].blocks[depth][count - 1];
             data = std::move(*reusable);
         }
-        if (!data) data.reset(new (std::nothrow) float[size]);
+        if (!data) data.reset(new (std::nothrow) T[size]);
         if (!data) team.failed.store(true, std::memory_order_relaxed);
     }
     ~GraphBuffer() {
         if (reusable && !*reusable) *reusable = std::move(data);
     }
-    float* get() const { return data.get(); }
+    T* get() const { return borrowed ? borrowed : data.get(); }
 };
 
-template <int Depth>
-void graph_node(int n, const float* a, int lda, const float* b, int ldb,
-                float* c, int ldc, GraphTeam& team);
+template <int Depth, typename T>
+void graph_node(int n, const T* a, int lda, const T* b, int ldb,
+                T* c, int ldc, GraphTeam<T>& team);
 
-template <int Depth, std::size_t Slot>
-void graph_product(int half, InputQuadrants a, int lda, InputQuadrants b, int ldb,
-                   ProductBlock out, GraphTeam& team) {
+template <int Depth, std::size_t Slot, typename T, typename Block>
+void graph_product(int half, std::array<const T*, 4> a, int lda, std::array<const T*, 4> b, int ldb,
+                   Block out, GraphTeam<T>& team) {
 #pragma omp task firstprivate(half, a, lda, b, ldb, out) shared(team)
     {
         if (!team.failed.load(std::memory_order_relaxed)) {
@@ -679,10 +771,11 @@ void graph_product(int half, InputQuadrants a, int lda, InputQuadrants b, int ld
             constexpr int count = (left.operation != Combine::Copy) + (right.operation != Combine::Copy);
             static_assert(count >= 1);
             const auto area = std::size_t(half) * half;
-            GraphBuffer sums(team, Depth, count, area);
+            T* storage = Depth == team.retained_depth ? team.top_sums + graph_sum_offsets[Slot] * area : nullptr;
+            GraphBuffer sums(team, Depth, count, area, storage);
             if (sums.get()) {
-                float* sa = sums.get();
-                float* sb = sa + (left.operation != Combine::Copy ? area : 0);
+                T* sa = sums.get();
+                T* sb = sa + (left.operation != Combine::Copy ? area : 0);
                 const auto prepare = [&](int col, int cols) {
                     for (int j = col; j < col + cols; ++j) {
                         if constexpr (left.operation != Combine::Copy)
@@ -709,36 +802,47 @@ void graph_product(int half, InputQuadrants a, int lda, InputQuadrants b, int ld
     }
 }
 
-template <int Depth, std::size_t... Slot>
-void graph_children(int half, const InputQuadrants& a, int lda, const InputQuadrants& b, int ldb,
-                    const ProductBlocks& products, GraphTeam& team, std::index_sequence<Slot...>) {
+template <int Depth, typename T, typename Block, std::size_t... Slot>
+void graph_children(int half, const std::array<const T*, 4>& a, int lda, const std::array<const T*, 4>& b, int ldb,
+                    const std::array<Block, ProductCount>& products, GraphTeam<T>& team, std::index_sequence<Slot...>) {
     (graph_product<Depth, Slot>(half, a, lda, b, ldb, products[Slot], team), ...);
 }
 
-template <int Depth>
-void graph_node(int n, const float* a, int lda, const float* b, int ldb,
-                float* c, int ldc, GraphTeam& team) {
+template <int Depth, typename T>
+void graph_node(int n, const T* a, int lda, const T* b, int ldb,
+                T* c, int ldc, GraphTeam<T>& team) {
     const int half = n / 2;
     const auto qa = quadrants(a, half, half, lda), qb = quadrants(b, half, half, ldb);
     const auto qc = quadrants(c, half, half, ldc);
     if constexpr (Depth == 1) {
         // One job owns the four output microtiles and merges its seven products in cache.
         constexpr int tile = 128;
+        constexpr bool fp32 = std::is_same_v<T, float>;
+        constexpr int interleaved_rows = 64;
+        const bool interleave = team.interleave_k && half == (fp32 ? 1024 : 512);
+        const int tile_rows = interleave ? interleaved_rows : tile;
         if (half <= tile) {
-            leaf_tile<32, tile, tile>(half, half, half, qa, lda, 0, qb, ldb, 0, qc, ldc);
+            leaf_tile<fp32 ? 32 : 48, tile, tile>(half, half, half, qa, lda, 0, qb, ldb, 0, qc, ldc);
             return;
         }
 #pragma omp taskgroup
         {
             for (int col = 0; col < half; col += tile)
-                for (int row = 0; row < half; row += tile) {
-#pragma omp task firstprivate(col, row, half, qa, qb, qc, lda, ldb, ldc)
-                    leaf_tile<64, tile, tile>(std::min(tile, half - row), std::min(tile, half - col),
-                                              half, qa, lda, row, qb, ldb, col, qc, ldc);
+                for (int row = 0; row < half; row += tile_rows) {
+#pragma omp task firstprivate(col, row, half, qa, qb, qc, lda, ldb, ldc, interleave, tile_rows)
+                    {
+                        const int rows = std::min(tile_rows, half - row), cols = std::min(tile, half - col);
+                        if (interleave)
+                            leaf_tile<fp32 ? 64 : 32, tile, interleaved_rows, true>(rows, cols, half,
+                                qa, lda, row, qb, ldb, col, qc, ldc);
+                        else
+                            leaf_tile<fp32 ? 64 : 48, tile, tile>(rows, cols, half, qa, lda, row, qb, ldb, col, qc, ldc);
+                    }
                 }
         }
     } else {
-        GraphBuffer scratch(team, Depth, 3, std::size_t(half) * half);
+        GraphBuffer scratch(team, Depth, 3, std::size_t(half) * half,
+                            Depth == team.retained_depth ? team.top_products : nullptr);
         if (!scratch.get()) return;
         const auto products = workspace_products(qc, ldc, scratch.get(), half, half);
 #pragma omp taskgroup
@@ -756,15 +860,30 @@ void graph_node(int n, const float* a, int lda, const float* b, int ldb,
         }
     }
 }
-} // namespace
-#endif
 
-bool multiply_task_graph(int depth, int n, const float* a, int lda, const float* b, int ldb,
-                         float* c, int ldc, int workers) {
-#ifdef _OPENMP
+template <typename T>
+bool run_task_graph(int depth, int n, const T* a, int lda, const T* b, int ldb,
+                    T* c, int ldc, int workers, ScratchBuffer<T>* retained = nullptr) {
     if (depth < 2 || depth > 6 || n < (32 << depth) || n % (32 << depth) || workers < 2) return false;
-    GraphTeam team(workers);
+    GraphTeam<T> team(workers);
     if (!team.workers) return false;
+    team.interleave_k = workers >= 16 && (n == 8192 || n == 16384);
+    ScratchBuffer<T> temporary;
+    // FP64 starts with one contiguous root buffer, including for one-off calls.
+    if constexpr (std::is_same_v<T, double>) {
+        if (!retained) retained = &temporary;
+    }
+    if (retained) {
+        // Store the root products and generated operand sums together.
+        const auto area = size_t(n / 2) * (n / 2);
+        try {
+            team.top_products = retained->get((3 + graph_sum_offsets.back()) * area);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        team.top_sums = team.top_products + 3 * area;
+        team.retained_depth = depth;
+    }
 #pragma omp parallel num_threads(workers)
     {
 #pragma omp single nowait
@@ -779,6 +898,500 @@ bool multiply_task_graph(int depth, int n, const float* a, int lda, const float*
         }
     }
     return !team.failed.load(std::memory_order_relaxed);
+}
+
+template <typename T>
+struct ProductInput {
+    std::array<const T*, 8> source{};
+    std::array<int, 8> rows{}, cols{};
+    int whole_rows, whole_cols;
+    std::array<Combine, 3> operation{Combine::Copy, Combine::Copy, Combine::Copy};
+};
+
+template <std::size_t Levels, typename T>
+ProductInput<T> product_input(const T* matrix, const std::array<int, Levels>& path,
+                              Operand ProductOperands::*operand, int rows, int cols, int ld,
+                              int valid_rows, int valid_cols) {
+    ProductInput<T> input;
+    input.whole_rows = rows;
+    input.whole_cols = cols;
+    std::array<Operand, Levels> forms;
+    for (std::size_t level = 0; level < Levels; ++level) {
+        forms[level] = schedule[path[level]].*operand;
+        input.operation[level] = forms[level].operation;
+    }
+    for (std::size_t term = 0; term < (1u << Levels); ++term) {
+        int row = 0, col = 0;
+        for (std::size_t level = 0; level < Levels; ++level) {
+            const auto form = forms[level];
+            const auto q = (term & (1u << level)) ? form.second : form.first;
+            const int shift = static_cast<int>(Levels - level - 1);
+            if (q == Q21 || q == Q22) row += rows << shift;
+            if (q == Q12 || q == Q22) col += cols << shift;
+        }
+        input.rows[term] = std::clamp(valid_rows - row, 0, rows);
+        input.cols[term] = std::clamp(valid_cols - col, 0, cols);
+        input.whole_rows = std::min(input.whole_rows, input.rows[term]);
+        input.whole_cols = std::min(input.whole_cols, input.cols[term]);
+        if (input.rows[term] && input.cols[term])
+            input.source[term] = matrix + size_t(col) * ld + row;
+    }
+    return input;
+}
+
+template <Combine Op, typename T>
+inline T input_value(T x, T y) {
+    if constexpr (Op == Combine::Add) return x + y;
+    if constexpr (Op == Combine::Subtract) return x - y;
+    return x;
+}
+
+template <Combine Outer, Combine Middle, Combine Inner, typename Load>
+inline auto evaluate_input(const Load& x) {
+    const auto left = input_value<Middle>(input_value<Outer>(x(0), x(1)), input_value<Outer>(x(2), x(3)));
+    if constexpr (Inner == Combine::Copy) {
+        return left;
+    } else {
+        const auto right = input_value<Middle>(input_value<Outer>(x(4), x(5)), input_value<Outer>(x(6), x(7)));
+        return input_value<Inner>(left, right);
+    }
+}
+
+template <Combine Outer, Combine Middle, Combine Inner, typename T>
+void pack_product_input(const ProductInput<T>& input, int rows, int cols, int ld, T* packed) {
+    if (input.whole_rows == rows && input.whole_cols == cols) {
+        for (int col = 0; col < cols; ++col) {
+            const auto offset = size_t(col) * ld;
+            T* dst = packed + size_t(col) * rows;
+#pragma omp simd
+            for (int row = 0; row < rows; ++row)
+                dst[row] = evaluate_input<Outer, Middle, Inner>([&](int term) { return input.source[term][offset + row]; });
+        }
+        return;
+    }
+
+    // Short input fringes behave as zero without copying the entire operand.
+    for (int col = 0; col < cols; ++col) {
+        const auto offset = size_t(col) * ld;
+        T* dst = packed + size_t(col) * rows;
+        const int full_rows = col < input.whole_cols ? input.whole_rows : 0;
+#pragma omp simd
+        for (int row = 0; row < full_rows; ++row)
+            dst[row] = evaluate_input<Outer, Middle, Inner>([&](int term) { return input.source[term][offset + row]; });
+        for (int row = full_rows; row < rows; ++row)
+            dst[row] = evaluate_input<Outer, Middle, Inner>([&](int term) {
+                return col < input.cols[term] && row < input.rows[term] ? input.source[term][offset + row] : T{};
+            });
+    }
+}
+
+template <Combine Outer, Combine Middle, typename T>
+void pack_product_input(const ProductInput<T>& input, int rows, int cols, int ld, T* packed) {
+    switch (input.operation[2]) {
+        case Combine::Copy: return pack_product_input<Outer, Middle, Combine::Copy>(input, rows, cols, ld, packed);
+        case Combine::Add: return pack_product_input<Outer, Middle, Combine::Add>(input, rows, cols, ld, packed);
+        case Combine::Subtract: return pack_product_input<Outer, Middle, Combine::Subtract>(input, rows, cols, ld, packed);
+    }
+}
+
+template <Combine Outer, typename T>
+void pack_product_input(const ProductInput<T>& input, int rows, int cols, int ld, T* packed) {
+    switch (input.operation[1]) {
+        case Combine::Copy: return pack_product_input<Outer, Combine::Copy>(input, rows, cols, ld, packed);
+        case Combine::Add: return pack_product_input<Outer, Combine::Add>(input, rows, cols, ld, packed);
+        case Combine::Subtract: return pack_product_input<Outer, Combine::Subtract>(input, rows, cols, ld, packed);
+    }
+}
+
+template <typename T>
+const T* pack_product_input(const ProductInput<T>& input, int rows, int cols, int& ld, T* packed) {
+    const auto [outer, middle, inner] = input.operation;
+    if (outer == Combine::Copy && middle == Combine::Copy && inner == Combine::Copy &&
+        input.rows[0] == rows && input.cols[0] == cols) return input.source[0];
+    switch (outer) {
+        case Combine::Copy: pack_product_input<Combine::Copy>(input, rows, cols, ld, packed); break;
+        case Combine::Add: pack_product_input<Combine::Add>(input, rows, cols, ld, packed); break;
+        case Combine::Subtract: pack_product_input<Combine::Subtract>(input, rows, cols, ld, packed); break;
+    }
+    ld = rows;
+    return packed;
+}
+
+template <typename Block, typename T>
+struct ProductNode {
+    std::array<T*, 4> output;
+    std::array<Block, ProductCount> products;
+    int ld;
+
+    void merge(int row, int col, int rows, int cols) const {
+        auto tiles = products;
+        auto dst = output;
+        for (auto& tile : tiles) tile.data += row + size_t(col) * tile.ld;
+        for (auto& quadrant : dst) quadrant += row + size_t(col) * ld;
+        merge_products(rows, 0, cols, tiles, dst, ld);
+    }
+};
+
+// Winograd forms reuse operand sums and keep four products in the output quadrants.
+template <int Depth, int WinogradDepth, typename T>
+static void recurse_winograd(int n, const T* a, int lda, const T* b, int ldb, T* c, int ldc, T* work) {
+    static_assert(Depth > WinogradDepth);
+    if constexpr (WinogradDepth == 0) {
+        recurse<Depth>(n, n, n, a, lda, b, ldb, c, ldc, work);
+        return;
+    } else {
+        const int h = n / 2;
+        const int ld = sum_stride<T>(h);
+        const auto qa = quadrants(a, h, h, lda);
+        const auto qb = quadrants(b, h, h, ldb);
+        const auto qc = quadrants(c, h, h, ldc);
+        T* const x = work;
+        T* const y = x + size_t(ld) * h;
+        T* const child = y + size_t(ld) * h;
+        T* const c11 = qc[Q11];
+        T* const c12 = qc[Q12];
+        T* const c21 = qc[Q21];
+        T* const c22 = qc[Q22];
+
+        for (int j = 0; j < h; ++j) {
+            const T* a11 = qa[Q11] + size_t(j) * lda;
+            const T* a21 = qa[Q21] + size_t(j) * lda;
+            const T* b22 = qb[Q22] + size_t(j) * ldb;
+            const T* b12 = qb[Q12] + size_t(j) * ldb;
+            T* s = x + size_t(j) * ld;
+            T* t = y + size_t(j) * ld;
+            for (int i = 0; i < h; ++i) {
+                s[i] = a11[i] - a21[i];
+                t[i] = b22[i] - b12[i];
+            }
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, x, ld, y, ld, c21, ldc, child);  // P7
+        for (int j = 0; j < h; ++j) {
+            const T* a21 = qa[Q21] + size_t(j) * lda;
+            const T* a22 = qa[Q22] + size_t(j) * lda;
+            const T* b12 = qb[Q12] + size_t(j) * ldb;
+            const T* b11 = qb[Q11] + size_t(j) * ldb;
+            T* s = x + size_t(j) * ld;
+            T* t = y + size_t(j) * ld;
+            for (int i = 0; i < h; ++i) {
+                s[i] = a21[i] + a22[i];
+                t[i] = b12[i] - b11[i];
+            }
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, x, ld, y, ld, c22, ldc, child);  // P5
+        for (int j = 0; j < h; ++j) {
+            const T* a11 = qa[Q11] + size_t(j) * lda;
+            const T* b22 = qb[Q22] + size_t(j) * ldb;
+            T* s = x + size_t(j) * ld;
+            T* t = y + size_t(j) * ld;
+            for (int i = 0; i < h; ++i) {
+                s[i] -= a11[i];
+                t[i] = b22[i] - t[i];
+            }
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, x, ld, y, ld, c12, ldc, child);  // P6
+        for (int j = 0; j < h; ++j) {
+            const T* a12 = qa[Q12] + size_t(j) * lda;
+            const T* b21 = qb[Q21] + size_t(j) * ldb;
+            T* s = x + size_t(j) * ld;
+            T* t = y + size_t(j) * ld;
+            for (int i = 0; i < h; ++i) {
+                s[i] = a12[i] - s[i];
+                t[i] -= b21[i];
+            }
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, x, ld, qb[Q22], ldb, c11, ldc, child);  // P3
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, qa[Q11], lda, qb[Q11], ldb, x, ld, child);  // P1
+        for (int j = 0; j < h; ++j) {
+            const T* p1 = x + size_t(j) * ld;
+            const T* p3 = c11 + size_t(j) * ldc;
+            T* u5 = c12 + size_t(j) * ldc;
+            T* u6 = c21 + size_t(j) * ldc;
+            T* u7 = c22 + size_t(j) * ldc;
+            for (int i = 0; i < h; ++i) {
+                const T u2 = p1[i] + u5[i];
+                const T u3 = u2 + u6[i];
+                const T p5 = u7[i];
+                u5[i] = (u2 + p5) + p3[i];
+                u6[i] = u3;
+                u7[i] = u3 + p5;
+            }
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, qa[Q22], lda, y, ld, c11, ldc, child);  // P4
+        for (int j = 0; j < h; ++j) {
+            const auto off = size_t(j) * ldc;
+            for (int i = 0; i < h; ++i) c21[off + i] -= c11[off + i];
+        }
+        recurse_winograd<Depth - 1,WinogradDepth - 1>(h, qa[Q12], lda, qb[Q21], ldb, c11, ldc, child);  // P2
+        store_product(h, h, x, ld, c11, ldc, true);
+    }
+}
+
+template <int Levels, int LocalDepth, int WinogradDepth = 0, typename T>
+bool multiply_frontier(int m, int n, int k, int valid_m, int valid_n, int valid_k, const T* a, int lda,
+                       const T* b, int ldb, T* c, int ldc, int workers, ScratchBuffer<T>* retained) {
+    static_assert(Levels == 2 || Levels == 3);
+    using Block = std::conditional_t<std::is_same_v<T, float>, ProductBlock, DoubleProductBlock>;
+    constexpr int p = ProductCount;
+    constexpr int node_count = Levels == 2 ? 1 + p : 1 + p + p * p;
+    constexpr int jobs = Levels == 2 ? p * p : p * p * p;
+    workers = std::min(workers, jobs);
+    const int rows = m >> Levels, cols = n >> Levels, inner = k >> Levels;
+    const size_t area_a = size_t(rows) * inner, area_b = size_t(inner) * cols;
+    const size_t stride = area_a + area_b + workspace_elements<T>(rows, cols, inner, LocalDepth);
+    std::array<int, Levels + 1> first_node{};
+    size_t shared_count = 0;
+    for (int level = 0, count = 1; level < Levels; ++level, count *= p) {
+        first_node[level + 1] = first_node[level] + count;
+        shared_count += 3 * size_t(count) * (m >> (level + 1)) * (n >> (level + 1));
+    }
+
+    // Reserve all scratch before starting the team, so allocation failure can fall back.
+    ScratchBuffer<T> temporary;
+    T* shared;
+    try {
+        shared = (retained ? *retained : temporary).get(shared_count + stride * workers);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    T* const local = shared + shared_count;
+    std::array<ProductNode<Block, T>, node_count> nodes;
+    for (int level = 0; level < Levels; ++level) {
+        const int height = m >> (level + 1), width = n >> (level + 1);
+        for (int i = first_node[level]; i < first_node[level + 1]; ++i) {
+            const auto [dst, ld] = i == 0 ? Block{c, ldc} : nodes[(i - 1) / p].products[(i - 1) % p];
+            const auto output = quadrants(dst, height, width, ld);
+            nodes[i] = {output, workspace_products<Block>(output, ld, shared, height, width), ld};
+            shared += 3 * size_t(height) * width;
+        }
+    }
+
+    constexpr int tile_rows = 256, tile_cols = 16;
+    const int row_tiles = (rows - 1) / tile_rows + 1, col_tiles = (cols - 1) / tile_cols + 1;
+    const int first_job_node = first_node[Levels - 1];
+#pragma omp parallel num_threads(workers)
+    {
+        T* const pa = local + stride * omp_get_thread_num();
+        T* const pb = pa + area_a;
+        T* const scratch = pb + area_b;
+        // Evaluate the nested input combinations directly into the worker's packed matrices.
+#pragma omp for schedule(dynamic, 1)
+        for (int job = 0; job < jobs; ++job) {
+            std::array<int, Levels> path;
+            for (int level = Levels - 1, index = job; level >= 0; --level, index /= p)
+                path[level] = index % p;
+            const auto left = product_input(a, path, &ProductOperands::a, rows, inner, lda, valid_m, valid_k);
+            const auto right = product_input(b, path, &ProductOperands::b, inner, cols, ldb, valid_k, valid_n);
+            int la = lda, lb = ldb;
+            const T* lhs = pack_product_input(left, rows, inner, la, pa);
+            const T* rhs = pack_product_input(right, inner, cols, lb, pb);
+            const auto [dst, ld] = nodes[first_job_node + job / p].products[job % p];
+            if constexpr (WinogradDepth)
+                recurse_winograd<LocalDepth, WinogradDepth>(rows, lhs, la, rhs, lb, dst, ld, scratch);
+            else
+                recurse<LocalDepth>(rows, cols, inner, lhs, la, rhs, lb, dst, ld, scratch);
+        }
+
+        // A tile owns the same relative coordinates in every quadrant at every level.
+        // Reconstruct through all levels before moving on to keep intermediate writes hot.
+#pragma omp for schedule(static)
+        for (int tile = 0; tile < row_tiles * col_tiles; ++tile) {
+            const int row = tile % row_tiles * tile_rows, col = tile / row_tiles * tile_cols;
+            const int height = std::min(tile_rows, rows - row), width = std::min(tile_cols, cols - col);
+            for (int level = Levels - 1, blocks = 1; level >= 0; --level, blocks *= 2)
+                for (int node = first_node[level]; node < first_node[level + 1]; ++node)
+                    for (int j = 0; j < blocks; ++j)
+                        for (int i = 0; i < blocks; ++i)
+                            nodes[node].merge(row + i * rows, col + j * cols, height, width);
+        }
+    }
+    return true;
+}
+
+template <typename T>
+bool multiply_frontier(int depth, int m, int n, int k, int valid_m, int valid_n, int valid_k, const T* a, int lda,
+                       const T* b, int ldb, T* c, int ldc, int workers, ScratchBuffer<T>* retained) {
+    switch (depth) {
+        case 4: return multiply_frontier<2, 2>(m, n, k, valid_m, valid_n, valid_k, a, lda, b, ldb, c, ldc, workers, retained);
+        case 5: return multiply_frontier<2, 3>(m, n, k, valid_m, valid_n, valid_k, a, lda, b, ldb, c, ldc, workers, retained);
+        case 6:
+            if constexpr (std::is_same_v<T, double>) {
+                if (workers >= 16)
+                    return multiply_frontier<3, 3>(m, n, k, valid_m, valid_n, valid_k, a, lda, b, ldb, c, ldc, workers, retained);
+            }
+            return multiply_frontier<2, 4>(m, n, k, valid_m, valid_n, valid_k, a, lda, b, ldb, c, ldc, workers, retained);
+    }
+    return false;
+}
+
+int frontier_extent(int extent, int step) {
+    const int tail = extent % step;
+    // Peel short fringes. Pad larger remainders so recursion still covers them.
+    return tail <= std::min(step / 4, 32) ? extent - tail : extent - tail + step;
+}
+
+template <typename T>
+bool multiply_ragged_frontier(int m, int n, int k, const T* a, int lda, const T* b, int ldb,
+                              T* c, int ldc, int workers, ParallelScratch<T>* retained) {
+    constexpr bool fp32 = std::is_same_v<T, float>;
+    const int shortest = std::min({m, n, k}), longest = std::max({m, n, k});
+    if (shortest < (fp32 ? 3000 : 4000) || longest > 32768 || longest > 4 * shortest) return false;
+    const int depth = shortest >= 12000 ? 6 : shortest >= 6000 ? 5 : 4;
+    const int padded_m = frontier_extent(m, (fp32 ? 32 : 1) << depth);
+    const int padded_n = frontier_extent(n, (fp32 ? 2 : 1) << depth);
+    const int padded_k = frontier_extent(k, (fp32 ? 8 : 1) << depth);
+    if (double(padded_m) * padded_n * padded_k > 1.18 * double(m) * n * k) return false;
+
+    const int rows = std::min(m, padded_m), cols = std::min(n, padded_n), inner = std::min(k, padded_k);
+    int graph_depth = 0;
+    if (workers >= 16 && (fp32 || retained || workers >= 24) && padded_m == padded_n && padded_n == padded_k) {
+        if (padded_n == 8192) graph_depth = fp32 ? 3 : 4;
+        if (padded_n == 16384 && fp32) graph_depth = 4;
+    }
+    const bool virtual_inputs = graph_depth == 0 && std::max({padded_m - rows, padded_n - cols, padded_k - inner}) <= 256;
+    const bool pad_a = !virtual_inputs && (rows != padded_m || inner != padded_k);
+    const bool pad_b = !virtual_inputs && (inner != padded_k || cols != padded_n);
+    const bool pad_c = rows != padded_m || cols != padded_n;
+    const size_t a_count = pad_a ? size_t(padded_m) * padded_k : 0;
+    const size_t b_count = pad_b ? size_t(padded_k) * padded_n : 0;
+    const size_t c_count = pad_c ? size_t(padded_m) * padded_n : 0;
+    ScratchBuffer<T> temporary;
+    T* padding = nullptr;
+    try {
+        padding = (retained ? retained->padding : temporary).get(a_count + b_count + c_count);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    T* ap = pad_a ? padding : nullptr;
+    T* bp = pad_b ? padding + a_count : nullptr;
+    T* cp = pad_c ? padding + a_count + b_count : nullptr;
+
+    constexpr int column_block = 64, row_block = 128;
+    const int pack_a_jobs = pad_a ? (padded_k - 1) / column_block + 1 : 0;
+    const int pack_b_jobs = pad_b ? (padded_n - 1) / column_block + 1 : 0;
+    const auto pack_columns = [&](int first, int height, int width, const T* src, int ld,
+                                  int padded_height, int padded_width, T* dst) {
+        const int count = std::min(column_block, padded_width - first);
+        const int live = std::clamp(width - first, 0, count);
+        pack_padded(height, live, src + size_t(std::min(first, width - 1)) * ld, ld,
+                    padded_height, count, dst + size_t(first) * padded_height);
+    };
+    if (pack_a_jobs + pack_b_jobs) {
+#pragma omp parallel for schedule(static) num_threads(workers)
+        for (int job = 0; job < pack_a_jobs + pack_b_jobs; ++job) {
+            if (job < pack_a_jobs)
+                pack_columns(job * column_block, rows, inner, a, lda, padded_m, padded_k, ap);
+            else
+                pack_columns((job - pack_a_jobs) * column_block, inner, cols, b, ldb, padded_k, padded_n, bp);
+        }
+    }
+    const T* lhs = pad_a ? ap : a;
+    const T* rhs = pad_b ? bp : b;
+    T* output = pad_c ? cp : c;
+    const int la = pad_a ? padded_m : lda, lb = pad_b ? padded_k : ldb, lc = pad_c ? padded_m : ldc;
+    const int valid_m = virtual_inputs ? rows : padded_m;
+    const int valid_n = virtual_inputs ? cols : padded_n;
+    const int valid_k = virtual_inputs ? inner : padded_k;
+    auto* workspace = retained ? &retained->frontier : nullptr;
+    const bool computed = graph_depth ? run_task_graph(graph_depth, padded_n, lhs, la, rhs, lb, output, lc, workers, workspace)
+                                      : multiply_frontier(depth, padded_m, padded_n, padded_k, valid_m, valid_n, valid_k,
+                                                          lhs, la, rhs, lb, output, lc, workers, workspace);
+    if (!computed) return false;
+
+    // The center receives its remaining K terms. The right and bottom strips
+    // cover disjoint outputs and compute their complete dot products.
+    const int center_jobs = pad_c || k > inner ? (cols - 1) / column_block + 1 : 0;
+    const int right_jobs = n > cols ? (rows - 1) / row_block + 1 : 0;
+    const int bottom_jobs = m > rows ? (n - 1) / column_block + 1 : 0;
+    if (center_jobs + right_jobs + bottom_jobs) {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+        for (int job = 0; job < center_jobs + right_jobs + bottom_jobs; ++job) {
+            if (job < center_jobs) {
+                const int col = job * column_block, count = std::min(column_block, cols - col);
+                T* dst = c + size_t(col) * ldc;
+                if (pad_c) store_product(rows, count, output + size_t(col) * lc, lc, dst, ldc, false);
+                if (k > inner)
+                    gemm(rows, count, k - inner, a + size_t(inner) * lda, lda, b + size_t(col) * ldb + inner, ldb,
+                         dst, ldc, true);
+            } else if (job < center_jobs + right_jobs) {
+                const int row = (job - center_jobs) * row_block;
+                gemm(std::min(row_block, rows - row), n - cols, k, a + row, lda, b + size_t(cols) * ldb, ldb,
+                     c + size_t(cols) * ldc + row, ldc, false);
+            } else {
+                const int col = (job - center_jobs - right_jobs) * column_block;
+                gemm(m - rows, std::min(column_block, n - col), k, a + rows, lda, b + size_t(col) * ldb, ldb,
+                     c + size_t(col) * ldc + rows, ldc, false);
+            }
+        }
+    }
+    return true;
+}
+} // namespace
+#endif
+
+template <typename T>
+bool multiply_parallel_strassen(int m, int n, int k, int depth, const T* a, int lda, const T* b, int ldb,
+                                T* c, int ldc, int workers, ParallelScratch<T>* retained) {
+#ifdef _OPENMP
+    if (workers < 2) return false;
+    if (m == n && n == k && (n == 8192 || n == 16384)) {
+        if constexpr (std::is_same_v<T, float>) {
+            // On larger teams, the FP32 task graph uses smaller per-worker tiles.
+            if (workers >= 16)
+                return retained && depth == 0 &&
+                       run_task_graph(n == 8192 ? 3 : 4, n, a, lda, b, ldb, c, ldc, workers, &retained->frontier);
+        } else if (depth == 0) {
+            auto* workspace = retained ? &retained->frontier : nullptr;
+            if (n == 16384 && workers >= 24) {
+                if (run_task_graph(5, n, a, lda, b, ldb, c, ldc, workers, workspace)) return true;
+                return multiply_frontier<3, 3, 2>(m, n, k, m, n, k, a, lda, b, ldb, c, ldc, workers, workspace);
+            }
+            // Four graph levels leave enough tiled work to balance P and E cores.
+            if (n == 8192 && workers >= 16 && (retained || workers >= 24) &&
+                run_task_graph(4, n, a, lda, b, ldb, c, ldc, workers, workspace)) return true;
+        }
+        if (depth == 0) depth = n == 8192 ? 5 : 6;
+        if (depth == 5 || (n == 16384 && depth == 6))
+            return multiply_frontier(depth, m, n, k, m, n, k, a, lda, b, ldb, c, ldc, workers,
+                                     retained ? &retained->frontier : nullptr);
+    } else if (depth == 0 && (m != n || n != k || n % 128 != 0)) {
+        const int shortest = std::min({m, n, k}), longest = std::max({m, n, k});
+        // Fuse the seven products and fringe handling in each output tile at medium sizes.
+        if (workers >= 8 && shortest >= 768 && longest <= 4352 && longest <= 4 * shortest &&
+            double(m) * n * k >= 2e9 && (m % 64 || n % 64 || k % 64)) {
+            bool computed;
+            if (workers == 8 && longest >= shortest + shortest / 4) {
+                if (shortest < 1024 && longest <= 2560)
+                    computed = fused_level<96, 144, true, 128>(m, n, k, a, lda, b, ldb, c, ldc, workers);
+                else if (k >= 3072) {
+                    constexpr int slab = std::is_same_v<T, float> ? 512 : 256;
+                    computed = fused_level<128, 144, true, 96, slab>(m, n, k, a, lda, b, ldb, c, ldc, workers);
+                } else {
+                    computed = fused_level<128, 144, true, 96>(m, n, k, a, lda, b, ldb, c, ldc, workers);
+                }
+            } else {
+                computed = multiply_fused_level(m, n, k, a, lda, b, ldb, c, ldc, workers);
+            }
+            if (computed) return true;
+        }
+        return multiply_ragged_frontier(m, n, k, a, lda, b, ldb, c, ldc, workers, retained);
+    }
+#else
+    (void)m; (void)n; (void)k; (void)depth; (void)a; (void)lda; (void)b; (void)ldb; (void)c; (void)ldc; (void)workers;
+    (void)retained;
+#endif
+    return false;
+}
+
+template bool multiply_parallel_strassen(int, int, int, int, const float*, int, const float*, int, float*, int, int,
+                                         ParallelScratch<float>*);
+template bool multiply_parallel_strassen(int, int, int, int, const double*, int, const double*, int, double*, int, int,
+                                         ParallelScratch<double>*);
+
+bool multiply_task_graph(int depth, int n, const float* a, int lda, const float* b, int ldb,
+                         float* c, int ldc, int workers) {
+#ifdef _OPENMP
+    return run_task_graph(depth, n, a, lda, b, ldb, c, ldc, workers);
 #else
     (void)depth; (void)n; (void)a; (void)lda; (void)b; (void)ldb; (void)c; (void)ldc; (void)workers;
     return false;
@@ -1094,11 +1707,18 @@ void dgemm_multi_io(int rows, int cols, int k, const Inputs& a, int lda,
     }
 
     constexpr int tile = 128;
+    const bool long_k = k / 4 >= std::max(rows, cols);
     for (int col = 0; col < cols;) {
         const int n = std::min(tile, cols - col);
         for (int row = 0; row < rows;) {
             const int m = std::min(tile, rows - row);
-            leaf_tile<32, tile, tile>(m, n, k, a, lda, row, b, ldb, col, c, ldc);
+            // A long reduction over a narrow output tile benefits from fewer partial C writes.
+            if (k <= 128)
+                leaf_tile<32, tile, tile>(m, n, k, a, lda, row, b, ldb, col, c, ldc);
+            else if (long_k)
+                leaf_tile<64, tile, tile>(m, n, k, a, lda, row, b, ldb, col, c, ldc);
+            else
+                leaf_tile<48, tile, tile>(m, n, k, a, lda, row, b, ldb, col, c, ldc);
             row += m;
         }
         col += n;

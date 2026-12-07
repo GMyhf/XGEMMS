@@ -21,26 +21,6 @@ template <typename T>
 struct TimedMethod { const char* name; LeafFn<T> leaf; ProductFn<T> scheduled = nullptr; };
 using Method = TimedMethod<double>;
 
-// Compensate both the product rounding and the dot-product summation. On MSVC
-// long double has the same precision as double.
-struct Reference {
-    double hi = 0, lo = 0, magnitude = 0;
-    void add(double a, double b) {
-        const double p = a * b, sum = hi + p, t = sum - hi;
-        lo += ((hi - (sum - t)) + (p - t)) + std::fma(a, b, -p);
-        hi = sum;
-        magnitude += std::abs(p);
-    }
-    template <typename T = double>
-    double check(T actual, int epsilon_limit = 32) const {
-        const double error = std::abs((actual - hi) - lo);
-        const double scaled = error / std::max(1.0, magnitude);
-        if (!(scaled <= epsilon_limit * std::numeric_limits<T>::epsilon()))
-            throw std::runtime_error("GEMM reference check failed");
-        return scaled;
-    }
-};
-
 static void check_independent_blocks(int m, int n, int k) {
     const int lda = m + 3, ldb = k + 5, ldc = m + 7;
     constexpr double guard = -123456789;
@@ -92,7 +72,8 @@ static void check_edges() {
     for (int m = 1; m <= 17; ++m)
         for (int n = 1; n <= 13; ++n)
             check_independent_blocks(m, n, (m + n) % 3 == 0 ? 0 : 31 + n);
-    for (Shape s : {Shape{0, 9, 5}, {7, 0, 11}, {65, 97, 129}, {129, 131, 67}, {9, 3, 513}})
+    for (Shape s : {Shape{0, 9, 5}, {7, 0, 11}, {33, 7, 128}, {65, 7, 144}, {65, 7, 145},
+                    {65, 97, 129}, {129, 131, 67}, {9, 3, 513}})
         check_independent_blocks(s.m, s.n, s.k);
     std::puts("# PASS independent quadrants, cancellation below FP32 precision, overwritten NaNs, zero K and untouched padding");
 }
