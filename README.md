@@ -1,6 +1,8 @@
 # xgemms
 
-用 C++17、AVX2 和 FMA 实现的单精度与双精度矩阵乘法。支持任意矩形，大型近方阵自动使用多线程 Strassen。只需将 `xgemms.hpp` 和 `xgemms.cpp` 加入项目，无需外部 BLAS。
+**xgemms = x GEMM Strassen**。前缀 `x` 表示单精度（`s`）或双精度（`d`），`GEMM` 指通用矩阵乘法，末尾的 `s` 代表 Strassen。
+
+支持任意矩形和多线程，大型近方阵自动使用 Strassen。只需将 `xgemms.hpp` 和 `xgemms.cpp` 加入项目，使用 C++17、AVX2 和 FMA 编译，无需外部 BLAS。
 
 ## 用法
 
@@ -32,3 +34,19 @@ clang++ -O3 -std=c++17 -mavx2 -mfma -pthread main.cpp xgemms.cpp -o demo.exe
 `compile` 的第二个参数是线程数，默认值为 1。相同尺寸可复用计划和工作区，每个并发调用需独立工作区。双精度时将数组和工作区的 `float` 换成 `double`。
 
 方阵可用 `xgemms::compile(n, depth, workers)` 配合 `xgemms::WorkspaceFor<T>` 手动指定深度，要求 `n` 是 `2^depth` 的整数倍。递归越深，舍入误差可能越大。
+
+## FP32 方阵性能
+
+Intel Core Ultra 9 275HX，Windows，Clang 22.1.6。与相同核心、线程数的 OpenBLAS 0.3.30 交替运行，复用执行计划和工作区。8192 测四轮，其余测两轮，取耗时中位数。D 表示递归深度。
+
+| 边长 | 核心 | 深度 | 相对 OpenBLAS | 等效 GFLOP/s | FMA 理论峰值 GFLOP/s | 等效吞吐 / 峰值 |
+|---:|---|---|---:|---:|---:|---:|
+| 8192 | 8P | D6 | 1.38× | 1,377 | 1,382.4 | 99.6% |
+| 16384 | 1P | D7 | 1.82× | 267 | 172.8 | 154.5% |
+| 16384 | 8P | D6 | 1.53× | 1,392 | 1,382.4 | 100.7% |
+| 32768 | 8P | D8 | **1.85×** | 1,662 | 1,382.4 | 120.2% |
+| 32768 | 8P+8E | D7 | 1.63× | **1,935** | 2,560.0 | 75.6% |
+
+等效吞吐按经典 GEMM 的 `2N³ / 耗时` 折算。Strassen 每层用 7 次子矩阵乘法替代 8 次，因此等效吞吐可以高于硬件峰值，实际 FMA 吞吐仍受硬件限制。
+
+理论峰值按每核每周期 [2 条 256 位 FMA](https://uops.info/html-instr/VFMADD231PS_YMM_YMM_YMM.html)（32 FLOP）和 [Intel 标称最高睿频](https://www.intel.com/content/www/us/en/products/sku/242293/intel-core-ultra-9-processor-275hx-36m-cache-up-to-5-40-ghz/specifications.html)（P 核 5.4 GHz，E 核 4.6 GHz）估算。多核同时持续运行时的频率通常更低。
