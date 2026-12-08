@@ -50,3 +50,7 @@ Intel Core Ultra 9 275HX，Windows，Clang 22.1.6。与相同核心、线程数�
 等效吞吐按经典 GEMM 的 `2N³ / 耗时` 折算。Strassen 每层用 7 次子矩阵乘法替代 8 次，因此等效吞吐可以高于硬件峰值，实际 FMA 吞吐仍受硬件限制。
 
 理论峰值按每核每周期 [2 条 256 位 FMA](https://uops.info/html-instr/VFMADD231PS_YMM_YMM_YMM.html)（32 FLOP）和 [Intel 标称最高睿频](https://www.intel.com/content/www/us/en/products/sku/242293/intel-core-ultra-9-processor-275hx-36m-cache-up-to-5-40-ghz/specifications.html)（P 核 5.4 GHz，E 核 4.6 GHz）估算。多核同时持续运行时的频率通常更低。
+
+## 许可证
+
+xgemms 采用 [GNU LGPL v3.0](COPYING.LESSER)（`LGPL-3.0-only`）。其引用的 GPL v3.0 全文见 [COPYING](COPYING)。

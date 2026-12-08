@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Qianyv-Li8262
+// SPDX-License-Identifier: LGPL-3.0-only
+
 #pragma once
 
 #include <algorithm>
